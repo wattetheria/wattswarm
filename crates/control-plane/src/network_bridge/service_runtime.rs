@@ -1275,8 +1275,10 @@ impl NetworkBridgeService {
                         response.feed_key.as_deref(),
                         &response.head_event_ids,
                         request_id,
-                        response.next_from_event_seq,
-                        has_gap,
+                        local_cursor,
+                        // A head past the cursor is fetched from the cursor on. Only an unknown
+                        // head at or before it means the lane has to be read from the start.
+                        has_gap && response.next_from_event_seq <= local_cursor,
                     );
                     let full_request_sent = has_gap
                         && self.request_backfill_lane_for_peer_now(
