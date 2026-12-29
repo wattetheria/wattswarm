@@ -25,7 +25,7 @@ fn backfill_request_validate_enforces_bounds() {
         from_event_seq: 10,
         limit: 5,
         head_only: false,
-        feed_key: Some("feed".to_owned()),
+        feed_key: Some(BackfillFeed::All("feed".to_owned())),
         exclude_topic_events: false,
         known_event_ids: Vec::new(),
     };
@@ -201,6 +201,7 @@ fn backfill_response_validate_enforces_bounds() {
         next_from_event_seq: 10,
         head_only: false,
         feed_key: Some("feed".to_owned()),
+        review: None,
         head_event_ids: vec!["evt-1".to_owned()],
         items: vec![b"event".to_vec()],
     };
@@ -229,6 +230,27 @@ fn backfill_response_validate_enforces_bounds() {
         .validate(10, 20)
         .is_err()
     );
+    assert!(
+        serde_json::to_value(&response)
+            .unwrap()
+            .get("review")
+            .is_none()
+    );
+    let mut head = RawBackfillResponse {
+        head_only: true,
+        items: Vec::new(),
+        review: Some(BackfillWindow {
+            after: 1,
+            event_ids: vec!["evt-2".into()],
+        }),
+        ..response
+    };
+    head.validate(10, 20).unwrap();
+    head.head_only = false;
+    assert!(head.validate(10, 20).is_err());
+    head.head_only = true;
+    head.review.as_mut().unwrap().event_ids = vec!["evt".into(); MAX_BACKFILL_KNOWN_EVENT_IDS + 1];
+    assert!(head.validate(10, 20).is_err());
 }
 
 #[test]
@@ -247,6 +269,7 @@ fn raw_control_request_and_response_validate_payloads() {
         next_from_event_seq: 1,
         head_only: false,
         feed_key: None,
+        review: None,
         head_event_ids: Vec::new(),
         items: vec![b"event".to_vec(); 25],
     });

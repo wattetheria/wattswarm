@@ -734,6 +734,16 @@ fn ui_accepts_topic_subscription_and_message_writes() {
             subscription_json["gossip_kinds"][0].as_str(),
             Some("messages")
         );
+        let addressed = app.clone().oneshot(
+            Request::builder().method("POST").uri("/api/topic/subscriptions")
+                .header("content-type","application/json")
+                .body(Body::from(serde_json::json!({
+                    "feed_key":"other.chat", "scope_hint":"group:other", "active":true,
+                    "agent_envelope":{"protocol":"google_a2a", "transport_profile":"wattswarm_mesh_addressed"}
+                }).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(addressed.status(),StatusCode::OK);
+        assert_eq!(json_from(addressed).await["gossip_kinds"],serde_json::json!(["addressed_messages"]));
 
         let message_res = app
             .clone()

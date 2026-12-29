@@ -5,6 +5,28 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Keep a targeted selector distinct from a plain feed name: a peer that only
+/// understands string keys must reject it, not silently serve the entire feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BackfillFeed {
+    All(String),
+    Addressed {
+        feed_key: String,
+        target_agent_id: String,
+        since_ms: u64,
+    },
+}
+
+impl BackfillFeed {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::All(key) => key,
+            Self::Addressed { feed_key, .. } => feed_key,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawBackfillRequest {
     pub scope: SwarmScope,
@@ -13,7 +35,7 @@ pub struct RawBackfillRequest {
     #[serde(default)]
     pub head_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feed_key: Option<String>,
+    pub feed_key: Option<BackfillFeed>,
     /// Keeps topic history on feed-specific lanes while this generic lane serves other events.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exclude_topic_events: bool,
@@ -33,9 +55,16 @@ impl RawBackfillRequest {
             bail!("backfill limit exceeds hard safety limit");
         }
         if let Some(feed_key) = &self.feed_key
-            && feed_key.trim().is_empty()
+            && feed_key.key().trim().is_empty()
         {
             bail!("backfill feed_key must not be empty");
+        }
+        if let Some(BackfillFeed::Addressed {
+            target_agent_id, ..
+        }) = &self.feed_key
+            && (target_agent_id.trim().is_empty() || self.head_only)
+        {
+            bail!("addressed backfill requires a recipient and an incremental page");
         }
         if self.exclude_topic_events && self.feed_key.is_some() {
             bail!("backfill topic exclusion cannot be combined with feed_key");
@@ -72,6 +101,13 @@ impl InboundControlPeer for RawBackfillRequest {
     }
 }
 
+/// A bounded slice of earlier history. The IDs are in ascending sequence order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillWindow {
+    pub after: u64,
+    pub event_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawBackfillResponse {
     pub scope: SwarmScope,
@@ -82,6 +118,8 @@ pub struct RawBackfillResponse {
     pub feed_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub head_event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<BackfillWindow>,
     pub items: Vec<Vec<u8>>,
 }
 
@@ -108,6 +146,13 @@ impl RawBackfillResponse {
         }
         if self.head_event_ids.len() > MAX_BACKFILL_KNOWN_EVENT_IDS {
             bail!("backfill response head_event_ids exceeds configured max");
+        }
+        if let Some(window) = &self.review
+            && (!self.head_only
+                || window.event_ids.len() > MAX_BACKFILL_KNOWN_EVENT_IDS
+                || window.event_ids.iter().any(|id| id.trim().is_empty()))
+        {
+            bail!("invalid backfill review window");
         }
         if self
             .head_event_ids

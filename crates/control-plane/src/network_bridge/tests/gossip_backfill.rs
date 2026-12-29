@@ -1,8 +1,8 @@
 use super::super::backfill::{
-    BACKFILL_KNOWN_EVENT_IDS_LIMIT, backfill_response_for_request_with_metrics,
-    recent_backfill_lane_event_ids,
+    backfill_response_for_request_with_metrics, recent_backfill_lane_event_ids,
 };
 use super::*;
+use crate::network_p2p::BackfillFeed;
 
 #[test]
 fn ingest_event_envelope_applies_remote_event_to_local_node() {
@@ -426,7 +426,7 @@ fn generic_backfill_lane_excludes_topic_events_served_by_feed_lane() {
             from_event_seq: 0,
             limit: 8,
             head_only: false,
-            feed_key: Some("watt.gossip.dm".to_owned()),
+            feed_key: Some(BackfillFeed::All("watt.gossip.dm".to_owned())),
             exclude_topic_events: false,
             known_event_ids: Vec::new(),
         },
@@ -451,6 +451,7 @@ fn ingest_backfill_response_rejects_scope_mismatch() {
         next_from_event_seq: 1,
         head_only: false,
         feed_key: None,
+        review: None,
         head_event_ids: Vec::new(),
         events: vec![EventEnvelope {
             scope: SwarmScope::Region("sol".to_owned()),
@@ -500,6 +501,7 @@ fn ingest_backfill_response_does_not_count_duplicate_events_as_applied() {
         next_from_event_seq: 1,
         head_only: false,
         feed_key: Some("crew.chat".to_owned()),
+        review: None,
         head_event_ids: vec![remote_event.event_id.clone()],
         events: vec![EventEnvelope {
             scope: SwarmScope::Group("crew-7".to_owned()),
@@ -528,6 +530,7 @@ fn ingest_backfill_response_skips_feed_subscription_wrong_lane() {
         next_from_event_seq: 1,
         head_only: false,
         feed_key: None,
+        review: None,
         head_event_ids: Vec::new(),
         events: vec![EventEnvelope {
             scope: SwarmScope::Global,
@@ -618,6 +621,7 @@ fn backfill_skipped_feed_subscription_wrong_lane_does_not_write_event_diagnostic
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: Vec::new(),
                     events: vec![EventEnvelope {
                         scope: SwarmScope::Global,
@@ -638,6 +642,113 @@ fn backfill_skipped_feed_subscription_wrong_lane_does_not_write_event_diagnostic
     let diagnostics = fs::read_to_string(diagnostics_path).unwrap_or_default();
     assert!(!diagnostics.contains("event.ingest.backfill"));
     assert!(!diagnostics.contains("FeedSubscriptionUpdated"));
+}
+
+#[test]
+fn local_only_topic_stays_in_store_but_out_of_gossip_and_backfill() {
+    let mut node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    node.emit_at(
+        1,
+        crate::types::EventPayload::TopicMessagePosted(crate::types::TopicMessagePostedPayload {
+            network_id: "default".to_owned(),
+            feed_key: "crew.chat".to_owned(),
+            scope_hint: "group:crew-7".to_owned(),
+            content_ref: sample_topic_content_ref("sha256:hello-crew", "node-local"),
+            local_content_cache: Some(json!("hello")),
+            reply_to_message_id: None,
+            agent_envelope: Some(crate::types::AgentEnvelope {
+                protocol: "google_a2a".to_owned(),
+                transport_profile: Some("local_only".to_owned()),
+                ..Default::default()
+            }),
+        }),
+        10,
+    )
+    .unwrap();
+    let events = node.store.load_all_events().unwrap();
+    let (_, event) = events.last().unwrap();
+    assert!(
+        node.store
+            .get_topic_message(&event.event_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(event_transport_route(&node, event).unwrap().is_none());
+    for head_only in [true, false] {
+        let request = BackfillRequest {
+            scope: SwarmScope::Group("crew-7".to_owned()),
+            from_event_seq: 0,
+            limit: 8,
+            head_only,
+            feed_key: Some(BackfillFeed::All("crew.chat".to_owned())),
+            exclude_topic_events: false,
+            known_event_ids: Vec::new(),
+        };
+        let response = backfill_response_for_request(&node, "peer", &request, 32, 64).unwrap();
+        assert!(response.events.is_empty());
+        assert!(response.head_event_ids.is_empty());
+        if head_only {
+            assert_eq!(response.next_from_event_seq, 0);
+        }
+    }
+}
+
+#[test]
+fn addressed_group_history_includes_only_recipient_and_explicit_group_notices() {
+    let mut node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let mut ids = Vec::new();
+    for (i, (profile, target)) in [
+        ("wattswarm_mesh_broadcast", None),
+        ("wattswarm_mesh", None),
+        ("local_only", None),
+        ("wattswarm_mesh", Some("other")),
+        ("wattswarm_mesh", Some("me")),
+        ("wattswarm_mesh_broadcast", None),
+        ("wattswarm_mesh_broadcast", Some("other")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let message = crate::types::TopicMessagePostedPayload {
+            network_id: "default".into(),
+            feed_key: "crew.chat".into(),
+            scope_hint: "group:crew-7".into(),
+            content_ref: sample_topic_content_ref(&format!("sha256:crew-{i}"), "node-local"),
+            local_content_cache: Some(json!({"text":format!("event-{i}")})),
+            reply_to_message_id: None,
+            agent_envelope: Some(crate::types::AgentEnvelope {
+                protocol: "google_a2a".into(),
+                transport_profile: Some(profile.into()),
+                target_agent_id: target.map(str::to_owned),
+                ..Default::default()
+            }),
+        };
+        let event = node
+            .emit_at(
+                1,
+                crate::types::EventPayload::TopicMessagePosted(message),
+                10 + i as u64,
+            )
+            .unwrap();
+        ids.push(event.event_id);
+    }
+    let request = BackfillRequest {
+        scope: SwarmScope::Group("crew-7".into()),
+        from_event_seq: 0,
+        limit: 8,
+        head_only: false,
+        feed_key: Some(BackfillFeed::Addressed {
+            feed_key: "crew.chat".into(),
+            target_agent_id: "me".into(),
+            since_ms: 11,
+        }),
+        exclude_topic_events: false,
+        known_event_ids: Vec::new(),
+    };
+    let response = backfill_response_for_request(&node, "peer", &request, 32, 64).unwrap();
+    let received: Vec<_> = response.events.iter().map(|e| &e.event.event_id).collect();
+    assert_eq!(received, [&ids[4], &ids[5]]);
+    assert_eq!(response.next_from_event_seq, node.head_seq().unwrap());
 }
 
 #[test]
@@ -680,7 +791,7 @@ fn topic_backfill_response_filters_by_feed_key() {
             from_event_seq: 0,
             limit: 8,
             head_only: false,
-            feed_key: Some("crew.chat".to_owned()),
+            feed_key: Some(BackfillFeed::All("crew.chat".to_owned())),
             exclude_topic_events: false,
             known_event_ids: Vec::new(),
         },
@@ -746,6 +857,7 @@ fn topic_backfill_response_advances_local_cursor() {
         next_from_event_seq: 7,
         head_only: false,
         feed_key: Some("crew.chat".to_owned()),
+        review: None,
         head_event_ids: Vec::new(),
         events: vec![EventEnvelope {
             scope: SwarmScope::Group("crew-7".to_owned()),
@@ -895,70 +1007,104 @@ fn backfill_response_scope_indexed_isolates_and_advances_cursor() {
     assert_eq!(deduped_ids, vec![a3]);
 }
 
-/// Compares heads with `remote` and pulls one page when that reports a gap, as one
-/// anti-entropy round does. Returns how many events the page carried and how many were new.
+/// Run the real head and page requests over two loopback Iroh endpoints.
 fn run_crew_chat_backfill_round(
     service: &mut NetworkBridgeService,
     local: &mut Node,
-    remote: &Node,
-    peer: &NetworkNodeId,
-    round: u64,
+    provider: &mut NetworkBridgeService,
+    remote: &mut Node,
 ) -> Option<(usize, usize)> {
-    let scope = SwarmScope::Group("crew-7".to_owned());
-    let feed_key = Some("crew.chat");
-    let mut request = BackfillRequest {
-        scope: scope.clone(),
-        from_event_seq: 0,
-        limit: crate::constants::BACKFILL_BATCH_EVENTS,
-        head_only: true,
-        feed_key: feed_key.map(ToOwned::to_owned),
-        exclude_topic_events: false,
-        known_event_ids: Vec::new(),
-    };
-    let head = backfill_response_for_request(remote, "remote", &request, 512, 8_192).expect("head");
-    let tick = service
-        .process_runtime_event(
-            local,
-            NetworkRuntimeEvent::BackfillResponse {
-                peer: peer.clone(),
-                request_id: BackfillRequestId::new(round * 2),
-                response: head,
-            },
-        )
-        .expect("compare heads");
-    let NetworkBridgeTick::TransportNotice { detail } = tick else {
-        panic!("head response must only compare heads");
-    };
-    if !detail.contains("gap=true") {
-        return None;
+    let peer = provider.local_peer_id().clone();
+    let lane = BackfillLaneKey::new(&SwarmScope::Group("crew-7".into()), Some("crew.chat"));
+    assert!(
+        service
+            .dispatch_backfill_lane(&peer, local, &lane, true, Instant::now())
+            .unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut head_received = false;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "backfill timed out after head={head_received}"
+        );
+        if let Some(event @ NetworkRuntimeEvent::BackfillRequest { .. }) =
+            provider.runtime.try_next_event().unwrap()
+        {
+            let tick = provider.process_runtime_event(remote, event).unwrap();
+            assert!(matches!(tick, NetworkBridgeTick::BackfillServed { .. }));
+        }
+        match service.runtime.try_next_event().unwrap() {
+            Some(NetworkRuntimeEvent::BackfillResponse {
+                peer: sender,
+                request_id,
+                response,
+            }) => {
+                assert_eq!(sender, peer);
+                let pending =
+                    &service.peer_sync_state[&peer].inflight_backfill_requests[&request_id];
+                assert_eq!(pending.lane_key(), lane);
+                assert_eq!(pending.request.head_only, !head_received);
+                assert_eq!(response.head_only, !head_received);
+                let received = response.events.len();
+                let tick = service
+                    .process_runtime_event(
+                        local,
+                        NetworkRuntimeEvent::BackfillResponse {
+                            peer: sender,
+                            request_id,
+                            response,
+                        },
+                    )
+                    .unwrap();
+                if !head_received {
+                    head_received = true;
+                    let NetworkBridgeTick::TransportNotice { detail } = tick else {
+                        panic!("expected head comparison")
+                    };
+                    let pending = service.peer_sync_state[&peer].inflight_backfills();
+                    if detail.contains("gap=false") {
+                        assert_eq!(pending, 0);
+                        return None;
+                    }
+                    assert!(detail.contains("full_request_sent=true"), "{detail}");
+                    assert_eq!(pending, 1);
+                } else {
+                    let NetworkBridgeTick::BackfillApplied { events, .. } = tick else {
+                        panic!("expected applied page")
+                    };
+                    assert_eq!(service.peer_sync_state[&peer].inflight_backfills(), 0);
+                    return Some((received, events));
+                }
+            }
+            Some(NetworkRuntimeEvent::BackfillOutboundFailure { error, .. }) => panic!("{error}"),
+            _ => thread::sleep(Duration::from_millis(2)),
+        }
     }
+}
 
-    request.head_only = false;
-    request.from_event_seq = service.peer_sync_state[peer].backfill_cursor(&scope, feed_key);
-    request.known_event_ids = recent_backfill_lane_event_ids(
-        local,
-        &scope,
-        feed_key,
-        false,
-        BACKFILL_KNOWN_EVENT_IDS_LIMIT,
-    )
-    .expect("known event ids");
-    let page = backfill_response_for_request(remote, "remote", &request, 512, 8_192).expect("page");
-    let received = page.events.len();
-    let tick = service
-        .process_runtime_event(
-            local,
-            NetworkRuntimeEvent::BackfillResponse {
-                peer: peer.clone(),
-                request_id: BackfillRequestId::new(round * 2 + 1),
-                response: page,
-            },
-        )
-        .expect("apply page");
-    let NetworkBridgeTick::BackfillApplied { events, .. } = tick else {
-        panic!("page response must be applied");
-    };
-    Some((received, events))
+fn crew_bridge(label: &str) -> (PathBuf, NetworkBridgeService) {
+    let dir = temp_startup_dir(label);
+    let seed: [u8; 32] = rand::random();
+    fs::write(dir.join("node_seed.hex"), hex::encode(seed)).unwrap();
+    ensure_test_relay_urls(&dir);
+    let service = super::peer_sync::loopback_bridge_service(&dir, seed);
+    (dir, service)
+}
+
+fn connect_crew(local: &mut NetworkBridgeService, provider: &mut NetworkBridgeService, dir: &Path) {
+    let peer = provider.local_peer_id().clone();
+    let contact =
+        export_local_contact_material_for_network_peer_id(dir, peer.as_str(), observed_at_ms())
+            .unwrap();
+    local
+        .runtime
+        .upsert_remote_contact_material(peer.to_string(), contact)
+        .unwrap();
+    provider.record_peer_scope_activity(
+        local.local_peer_id().clone(),
+        &SwarmScope::Group("crew-7".into()),
+    );
 }
 
 #[test]
@@ -1007,16 +1153,12 @@ fn lane_longer_than_one_page_is_read_once_and_repairs_missed_events() {
             local.ingest_remote_if_new(event).expect("ingest message");
         }
     }
-    let mut service = NetworkBridgeService::new(
-        test_network_node(NetworkP2pConfig::default()).expect("network node"),
-        &[SwarmScope::Global, SwarmScope::Group("crew-7".to_owned())],
-        &NetworkProtocolParams::default(),
-    )
-    .expect("service");
-    let peer = random_network_node_id();
-
+    let _lock = lock_env_test_mutex();
+    let (local_dir, mut service) = crew_bridge("backfill-many");
+    let (remote_dir, mut provider) = crew_bridge("backfill-many-provider");
+    connect_crew(&mut service, &mut provider, &remote_dir);
     let rounds = (0..4)
-        .map(|round| run_crew_chat_backfill_round(&mut service, &mut local, &remote, &peer, round))
+        .map(|_| run_crew_chat_backfill_round(&mut service, &mut local, &mut provider, &mut remote))
         .collect::<Vec<_>>();
     let new_events = rounds.iter().flatten().map(|(_, new)| new).sum::<usize>();
     assert_eq!(new_events, 290, "every missed message arrives: {rounds:?}");
@@ -1024,12 +1166,123 @@ fn lane_longer_than_one_page_is_read_once_and_repairs_missed_events() {
 
     post(&mut remote, 400);
     assert_eq!(
-        run_crew_chat_backfill_round(&mut service, &mut local, &remote, &peer, 4),
+        run_crew_chat_backfill_round(&mut service, &mut local, &mut provider, &mut remote),
         Some((1, 1)),
         "a later message is fetched on its own"
     );
     assert_eq!(
-        run_crew_chat_backfill_round(&mut service, &mut local, &remote, &peer, 5),
+        run_crew_chat_backfill_round(&mut service, &mut local, &mut provider, &mut remote),
         None
     );
+    for dir in [local_dir, remote_dir] {
+        wattswarm_network_transport_iroh::shutdown_local_iroh_data_plane(&dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn rejected_tail_and_old_hole_do_not_replay_history() {
+    let _lock = lock_env_test_mutex();
+    let (local_dir, mut service) = crew_bridge("backfill-repair");
+    let (remote_dir, mut provider) = crew_bridge("backfill-source");
+    connect_crew(&mut service, &mut provider, &remote_dir);
+    let peer = provider.local_peer_id().clone();
+    let scope = SwarmScope::Group("crew-7".into());
+    let mut local = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let mut remote = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let mut history = Vec::new();
+    for i in 1..=400 {
+        let message = crate::types::TopicMessagePostedPayload {
+            network_id: "default".into(),
+            feed_key: "crew.chat".into(),
+            scope_hint: "group:crew-7".into(),
+            content_ref: sample_topic_content_ref(&format!("sha256:crew-{i}"), &remote.node_id()),
+            local_content_cache: Some(json!({"text":format!("crew-{i}")})),
+            reply_to_message_id: None,
+            agent_envelope: None,
+        };
+        history.push(
+            remote
+                .emit_at(
+                    1,
+                    crate::types::EventPayload::TopicMessagePosted(message),
+                    i,
+                )
+                .unwrap(),
+        );
+    }
+    // Reject only the last event at the receiver; it stays in the provider's latest eight.
+    local
+        .store
+        .put_node_penalty_with_network_ban(
+            &remote.node_id(),
+            "test window",
+            false,
+            true,
+            Some(401),
+            &local.node_id(),
+            400,
+        )
+        .unwrap();
+    assert!(local.ingest_remote_if_new(history[399].clone()).is_err());
+    let rounds: Vec<_> = (0..6)
+        .map(|_| run_crew_chat_backfill_round(&mut service, &mut local, &mut provider, &mut remote))
+        .collect();
+    assert_eq!(
+        rounds,
+        [Some((256, 256)), Some((144, 143)), None, None, None, None]
+    );
+    assert_eq!(
+        service.peer_sync_state[&peer].backfill_cursor(&scope, Some("crew.chat")),
+        400
+    );
+
+    // An existing cursor can be ahead of a hole, even as newer messages arrive.
+    let (gap_dir, mut gap_service) = crew_bridge("backfill-old-hole");
+    connect_crew(&mut gap_service, &mut provider, &remote_dir);
+    let mut receiver = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    for (i, event) in history[..399].iter().enumerate() {
+        if i != 41 {
+            assert!(receiver.ingest_remote_if_new(event.clone()).unwrap());
+        }
+    }
+    gap_service.record_peer_backfill_cursor(peer.clone(), &scope, Some("crew.chat"), 399);
+    let pages: Vec<_> = (0..10)
+        .filter_map(|round| {
+            let page = run_crew_chat_backfill_round(
+                &mut gap_service,
+                &mut receiver,
+                &mut provider,
+                &mut remote,
+            );
+            if round == 0 {
+                assert_eq!(page, Some((1, 1)));
+                let lane = BackfillLaneKey::new(&scope, Some("crew.chat"));
+                assert_eq!(
+                    gap_service.peer_sync_state[&peer].review_before[&lane],
+                    399 - BACKFILL_KNOWN_EVENT_IDS_LIMIT as u64,
+                    "new traffic must not stall the review of older messages"
+                );
+            }
+            page
+        })
+        .collect();
+    assert_eq!(pages, [(1, 1), (1, 1)]);
+    for event in [&history[41], &history[399]] {
+        assert!(
+            receiver
+                .store
+                .get_topic_message(&event.event_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        gap_service.peer_sync_state[&peer].backfill_cursor(&scope, Some("crew.chat")),
+        400
+    );
+    for dir in [local_dir, remote_dir, gap_dir] {
+        wattswarm_network_transport_iroh::shutdown_local_iroh_data_plane(&dir);
+        let _ = fs::remove_dir_all(dir);
+    }
 }

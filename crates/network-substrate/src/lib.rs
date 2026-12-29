@@ -62,9 +62,9 @@ pub use types::{
 };
 use wire::InboundControlPeer;
 pub use wire::{
-    RawAgentEnvelope, RawBackfillRequest, RawBackfillResponse, RawContactMaterial,
-    RawContactMaterialRequest, RawContactMaterialResponse, RawControlRequest, RawControlResponse,
-    RawGossipMessage, RawPeerRelationshipAction, RawPeerRelationshipRequest,
+    BackfillFeed, BackfillWindow, RawAgentEnvelope, RawBackfillRequest, RawBackfillResponse,
+    RawContactMaterial, RawContactMaterialRequest, RawContactMaterialResponse, RawControlRequest,
+    RawControlResponse, RawGossipMessage, RawPeerRelationshipAction, RawPeerRelationshipRequest,
     RawPeerRelationshipResponse, RawSourceAgentCard,
 };
 

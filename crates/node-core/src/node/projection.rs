@@ -349,6 +349,24 @@ impl Node {
             }
             EventPayload::FeedSubscriptionUpdated(payload) => {
                 let scope_hint = crate::types::normalized_scope_hint(&payload.scope_hint);
+                // Addressed backfill starts at the last join, not a mode change
+                // or renewal while the subscription was continuously active.
+                let mut updated_at = event.created_at;
+                if payload.active
+                    && payload
+                        .gossip_kinds
+                        .iter()
+                        .any(|kind| kind == "addressed_messages")
+                    && let Some(previous) = self.store.get_feed_subscription(
+                        &payload.network_id,
+                        &payload.subscriber_node_id,
+                        &payload.feed_key,
+                        &scope_hint,
+                    )?
+                    && previous.active
+                {
+                    updated_at = previous.updated_at;
+                }
                 self.store
                     .upsert_feed_subscription_with_provider_capabilities(
                         crate::storage::FeedSubscriptionUpsert {
@@ -359,7 +377,7 @@ impl Node {
                             gossip_kinds: &payload.gossip_kinds,
                             provider_capabilities: payload.provider_capabilities.as_ref(),
                             active: payload.active,
-                            updated_at: event.created_at,
+                            updated_at,
                         },
                     )?;
             }

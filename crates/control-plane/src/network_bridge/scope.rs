@@ -226,6 +226,16 @@ pub(super) fn event_transport_route(
     _node: &Node,
     event: &crate::types::Event,
 ) -> Result<Option<EventTransportRoute>> {
+    // Local projections must not be advertised or served through history pages.
+    if let crate::types::EventPayload::TopicMessagePosted(topic) = &event.payload
+        && topic
+            .agent_envelope
+            .as_ref()
+            .and_then(|e| e.transport_profile.as_deref())
+            == Some("local_only")
+    {
+        return Ok(None);
+    }
     let event_kind = event.payload.kind();
     let Some(scope) = signed_event_scope(event) else {
         return Ok(None);

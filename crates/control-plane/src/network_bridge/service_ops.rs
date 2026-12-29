@@ -1,5 +1,6 @@
 use super::bootstrap_contact::transport_contact_direct_network_addrs;
 use super::*;
+use crate::network_p2p::BackfillFeed;
 
 impl NetworkBridgeService {
     pub fn observability_snapshot(
@@ -272,15 +273,22 @@ impl NetworkBridgeService {
         let mut lanes = Vec::new();
         for scope in &scopes {
             let scope_hint = scope_hint_label(scope);
-            let request_scope_history =
-                *scope == SwarmScope::Global || self.subscribed_scope_kinds.contains_key(scope);
+            let mut subscriptions = active_subscriptions
+                .iter()
+                .filter(|subscription| subscription.scope_hint == scope_hint)
+                .peekable();
+            let request_scope_history = *scope == SwarmScope::Global
+                || (self.subscribed_scope_kinds.contains_key(scope)
+                    && (subscriptions.peek().is_none()
+                        || subscriptions.clone().any(|sub| {
+                            !sub.gossip_kinds
+                                .iter()
+                                .any(|kind| kind == "addressed_messages")
+                        })));
             if request_scope_history {
                 lanes.push(BackfillLaneKey::new(scope, None));
             }
-            for subscription in active_subscriptions
-                .iter()
-                .filter(|subscription| subscription.scope_hint == scope_hint)
-            {
+            for subscription in subscriptions {
                 let lane = BackfillLaneKey::new(scope, Some(&subscription.feed_key));
                 if !lanes.contains(&lane) {
                     lanes.push(lane);
@@ -350,7 +358,38 @@ impl NetworkBridgeService {
         Ok(requests_sent > 0)
     }
 
-    fn dispatch_backfill_lane(
+    pub(super) fn backfill_feed(
+        &self,
+        node: &Node,
+        scope: &SwarmScope,
+        key: &str,
+    ) -> Result<Option<BackfillFeed>> {
+        let network = current_network_context_id(node);
+        let local = node.node_id();
+        let subscription =
+            node.store
+                .get_feed_subscription(&network, &local, key, &scope_hint_label(scope))?;
+        let Some(subscription) = subscription.filter(|sub| {
+            sub.gossip_kinds
+                .iter()
+                .any(|kind| kind == "addressed_messages")
+        }) else {
+            return Ok(Some(BackfillFeed::All(key.to_owned())));
+        };
+        let Some(dir) = self.state_dir.as_deref().filter(|_| subscription.active) else {
+            return Ok(None);
+        };
+        let checkpoint = load_network_permission_checkpoint(dir)?;
+        Ok(checkpoint
+            .filter(|checkpoint| checkpoint.node_id == local && checkpoint.network_id == network)
+            .map(|checkpoint| BackfillFeed::Addressed {
+                feed_key: key.to_owned(),
+                target_agent_id: checkpoint.agent_did,
+                since_ms: subscription.updated_at,
+            }))
+    }
+
+    pub(super) fn dispatch_backfill_lane(
         &mut self,
         peer: &NetworkNodeId,
         node: &Node,
@@ -363,10 +402,26 @@ impl NetworkBridgeService {
         {
             return Ok(false);
         }
-        let from_event_seq = self.peer_sync_state.get(peer).map_or(0, |state| {
-            state.backfill_cursor(&lane.scope, lane.feed_key.as_deref())
-        });
-        let known_event_ids = if head_only {
+        let state = self
+            .peer_sync_state
+            .entry(peer.clone())
+            .or_insert_with(|| PeerSyncState::new_unobserved(now));
+        let cursor = state.backfill_cursor(&lane.scope, lane.feed_key.as_deref());
+        let review_before = *state.review_before.entry(lane.clone()).or_insert(cursor);
+        let feed_key = if let Some(key) = &lane.feed_key {
+            let Some(feed) = self.backfill_feed(node, &lane.scope, key)? else {
+                return Ok(false);
+            };
+            Some(feed)
+        } else {
+            None
+        };
+        // A recipient-specific page advances past unrelated events even when
+        // empty. A shared head or known-ID list would compare different histories.
+        let addressed = matches!(feed_key, Some(BackfillFeed::Addressed { .. }));
+        let head_only = head_only && !addressed;
+        let from_event_seq = if head_only { review_before } else { cursor };
+        let known_event_ids = if head_only || addressed {
             Vec::new()
         } else {
             recent_backfill_lane_event_ids(
@@ -377,37 +432,100 @@ impl NetworkBridgeService {
                 BACKFILL_KNOWN_EVENT_IDS_LIMIT,
             )?
         };
-        let timeout = self.peer_sync_state.get(peer).map_or(
-            BACKFILL_TIMEOUT_FALLBACK,
-            PeerSyncState::backfill_request_timeout,
-        );
-        let Some(request_id) = self.runtime.send_backfill_request(
+        self.send_backfill_page(
             peer,
             BackfillRequest {
                 scope: lane.scope.clone(),
                 from_event_seq,
                 limit: BACKFILL_BATCH_EVENTS,
                 head_only,
-                feed_key: lane.feed_key.clone(),
+                feed_key,
                 exclude_topic_events: lane.feed_key.is_none(),
                 known_event_ids,
             },
-            timeout,
-        )?
+            now,
+        )
+    }
+
+    fn send_backfill_page(
+        &mut self,
+        peer: &NetworkNodeId,
+        request: BackfillRequest,
+        now: Instant,
+    ) -> Result<bool> {
+        let timeout = self.peer_sync_state.get(peer).map_or(
+            BACKFILL_TIMEOUT_FALLBACK,
+            PeerSyncState::backfill_request_timeout,
+        );
+        let Some(request_id) =
+            self.runtime
+                .send_backfill_request(peer, request.clone(), timeout)?
         else {
             return Ok(false);
         };
         self.peer_sync_state
             .entry(peer.clone())
             .or_insert_with(|| PeerSyncState::new_unobserved(now))
-            .record_pending_backfill_with_timeout(
-                request_id,
-                lane.scope.clone(),
-                lane.feed_key.clone(),
-                now,
-                timeout,
-            );
+            .record_sent_backfill(request_id, request, now, timeout);
         Ok(true)
+    }
+
+    pub(super) fn review_backfill_window(
+        &mut self,
+        peer: &NetworkNodeId,
+        node: &Node,
+        lane: &BackfillLaneKey,
+        window: &crate::network_p2p::BackfillWindow,
+    ) -> Result<(bool, bool)> {
+        let Some(state) = self.peer_sync_state.get_mut(peer) else {
+            return Ok((false, false));
+        };
+        let cursor = state.backfill_cursor(&lane.scope, lane.feed_key.as_deref());
+        let before = state.review_before.entry(lane.clone()).or_insert(cursor);
+        if window.after >= *before {
+            return Ok((false, false));
+        }
+        let mut known = Vec::new();
+        for id in &window.event_ids {
+            if node.store.event_seq_for_event_id(id)?.is_some() {
+                known.push(id.clone());
+            }
+        }
+        let missing = window.event_ids.len() - known.len();
+        if missing == 0 {
+            *before = window.after;
+            return Ok((false, false));
+        }
+        let now = Instant::now();
+        if !self.peer_backfill_available(peer, now)
+            || !self.peer_backfill_lane_available(peer, &lane.scope, lane.feed_key.as_deref(), now)
+        {
+            return Ok((true, false));
+        }
+        let feed_key = if let Some(key) = &lane.feed_key {
+            // A subscription can change while its digest is in flight.
+            let Some(feed @ BackfillFeed::All(_)) = self.backfill_feed(node, &lane.scope, key)?
+            else {
+                return Ok((false, false));
+            };
+            Some(feed)
+        } else {
+            None
+        };
+        let sent = self.send_backfill_page(
+            peer,
+            BackfillRequest {
+                scope: lane.scope.clone(),
+                from_event_seq: window.after,
+                limit: missing,
+                head_only: false,
+                feed_key,
+                exclude_topic_events: lane.feed_key.is_none(),
+                known_event_ids: known,
+            },
+            now,
+        )?;
+        Ok((true, sent))
     }
 
     pub(crate) fn request_backfill_lane_for_peer_now(
@@ -1174,7 +1292,6 @@ impl NetworkBridgeService {
         head_event_ids: &[String],
         request_id: BackfillRequestId,
         next_from_event_seq: u64,
-        reset_cursor: bool,
     ) {
         let now = Instant::now();
         let next_retry_at = now + self.anti_entropy_interval;
@@ -1191,11 +1308,7 @@ impl NetworkBridgeService {
             state.backfill_successes = state.backfill_successes.saturating_add(1);
             state.backfill_failures = 0;
         }
-        if reset_cursor {
-            state.reset_backfill_cursor(scope, feed_key);
-        } else {
-            state.record_backfill_cursor(scope, feed_key, next_from_event_seq);
-        }
+        state.record_backfill_cursor(scope, feed_key, next_from_event_seq);
         self.persist_peer_sync_state_for_peer(&peer);
     }
 
@@ -1277,8 +1390,8 @@ impl NetworkBridgeService {
                     expired.push((
                         peer.clone(),
                         *request_id,
-                        pending.scope.clone(),
-                        pending.feed_key.clone(),
+                        pending.request.scope.clone(),
+                        pending.feed_key().map(str::to_owned),
                         pending.timeout,
                     ));
                 }

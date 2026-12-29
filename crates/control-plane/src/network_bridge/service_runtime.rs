@@ -139,8 +139,8 @@ fn record_backfill_outbound_failure_diagnostic(
         "peer_id": peer.to_string(),
         "endpoint_id": endpoint_id,
         "request_id": request_id.to_string(),
-        "feed_key": pending.and_then(|request| request.feed_key.as_deref()),
-        "scope": pending.map(|request| scope_hint_label(&request.scope)),
+        "feed_key": pending.and_then(PendingBackfillRequest::feed_key),
+        "scope": pending.map(|pending| scope_hint_label(&pending.request.scope)),
         "timeout_ms": pending.map(|request| request.timeout.as_millis()),
         "elapsed_ms": pending.map(|request| {
             failure_at
@@ -154,7 +154,7 @@ fn record_backfill_outbound_failure_diagnostic(
         "error": error,
     }));
     if let Some(pending) = pending {
-        diagnostic = diagnostic.scope(&pending.scope);
+        diagnostic = diagnostic.scope(&pending.request.scope);
     }
     diagnostics::record_diagnostic(state_dir, diagnostic);
 }
@@ -1150,7 +1150,8 @@ impl NetworkBridgeService {
                         scope: request.scope.clone(),
                         next_from_event_seq: request.from_event_seq,
                         head_only: request.head_only,
-                        feed_key: request.feed_key.clone(),
+                        feed_key: request.feed_key.as_ref().map(|feed| feed.key().to_owned()),
+                        review: None,
                         head_event_ids: Vec::new(),
                         events: Vec::new(),
                     }
@@ -1262,13 +1263,6 @@ impl NetworkBridgeService {
                     let local_cursor = self.peer_sync_state.get(&peer).map_or(0, |state| {
                         state.backfill_cursor(&response.scope, response.feed_key.as_deref())
                     });
-                    let mut has_gap = response.next_from_event_seq > local_cursor;
-                    for event_id in &response.head_event_ids {
-                        if node.store.event_seq_for_event_id(event_id)?.is_none() {
-                            has_gap = true;
-                            break;
-                        }
-                    }
                     self.record_peer_backfill_response_progress(
                         peer.clone(),
                         &response.scope,
@@ -1276,17 +1270,28 @@ impl NetworkBridgeService {
                         &response.head_event_ids,
                         request_id,
                         local_cursor,
-                        // A head past the cursor is fetched from the cursor on. Only an unknown
-                        // head at or before it means the lane has to be read from the start.
-                        has_gap && response.next_from_event_seq <= local_cursor,
                     );
-                    let full_request_sent = has_gap
-                        && self.request_backfill_lane_for_peer_now(
-                            &peer,
-                            node,
-                            &response.scope,
-                            response.feed_key.as_deref(),
-                        )?;
+                    // Consume the digest even on busy lanes. Only a missing
+                    // historical event needs the lane's page slot this round.
+                    let (repair_needed, repair_sent) = if let Some(window) = &response.review {
+                        let lane =
+                            BackfillLaneKey::new(&response.scope, response.feed_key.as_deref());
+                        self.review_backfill_window(&peer, node, &lane, window)?
+                    } else {
+                        (false, false)
+                    };
+                    let has_gap = repair_needed || response.next_from_event_seq > local_cursor;
+                    let full_request_sent = if repair_needed {
+                        repair_sent
+                    } else {
+                        has_gap
+                            && self.request_backfill_lane_for_peer_now(
+                                &peer,
+                                node,
+                                &response.scope,
+                                response.feed_key.as_deref(),
+                            )?
+                    };
                     diagnostics::record_diagnostic(
                         self.state_dir.as_deref(),
                         diagnostics::DiagnosticEvent::new(
@@ -1316,14 +1321,14 @@ impl NetworkBridgeService {
                 }
                 let applied_envelopes = ingest_backfill_response_events(node, &response)?;
                 let events = applied_envelopes.len();
-                let mut unknown_empty_head = false;
-                if response.events.is_empty() {
-                    for event_id in &response.head_event_ids {
-                        if node.store.event_seq_for_event_id(event_id)?.is_none() {
-                            unknown_empty_head = true;
-                            break;
-                        }
-                    }
+                // Only a returned repair page consumes its review window. Failed
+                // sends can be retried; a rejected event cannot rewind the lane.
+                if let Some(state) = self.peer_sync_state.get_mut(&peer)
+                    && let Some(pending) = state.inflight_backfill_requests.get(&request_id)
+                    && let Some(before) = state.review_before.get_mut(&pending.lane_key())
+                    && pending.request.from_event_seq < *before
+                {
+                    *before = pending.request.from_event_seq;
                 }
                 self.record_peer_backfill_response_progress(
                     peer.clone(),
@@ -1332,7 +1337,6 @@ impl NetworkBridgeService {
                     &response.head_event_ids,
                     request_id,
                     response.next_from_event_seq,
-                    unknown_empty_head,
                 );
                 if should_record_backfill_response_diagnostic(events) {
                     diagnostics::record_diagnostic(
@@ -1352,7 +1356,6 @@ impl NetworkBridgeService {
                             "events_received": response.events.len(),
                             "feed_key": response.feed_key,
                             "head_event_ids": response.head_event_ids,
-                            "unknown_empty_head": unknown_empty_head,
                             "next_from_event_seq": response.next_from_event_seq,
                         })),
                     );
@@ -1419,6 +1422,7 @@ impl NetworkBridgeService {
                     next_from_event_seq: response.next_from_event_seq,
                     head_only: false,
                     feed_key: response.feed_key.clone(),
+                    review: None,
                     head_event_ids: response.head_event_ids.clone(),
                     events: applied_envelopes,
                 };
@@ -1454,7 +1458,7 @@ impl NetworkBridgeService {
                 ).source_node_id(Some(peer.to_string())).details(json!({
                     "request_id": request_id.to_string(), "kind": "backfill.v1", "limit": BACKFILL_BATCH_EVENTS,
                     "timeout_ms": pending.map(|pending| pending.timeout.as_millis()),
-                    "scope": pending.map(|pending| &pending.scope), "feed_key": pending.and_then(|pending| pending.feed_key.as_deref()),
+                    "scope": pending.map(|pending| &pending.request.scope), "feed_key": pending.and_then(PendingBackfillRequest::feed_key),
                     "smoothed_latency_ms": state.and_then(|state| state.smoothed_backfill_latency_ms),
                     "attempt": state.map_or(1, |state| state.backfill_failures.saturating_add(1)),
                 }))
@@ -1470,6 +1474,29 @@ impl NetworkBridgeService {
                     });
                 }
                 let failure_at = Instant::now();
+                // The peer answered, but cannot decode a recipient selector.
+                // Cool only this lane; never retry it as an unrestricted feed.
+                if error.starts_with("decode iroh control request:")
+                    && let Some(state) = self.peer_sync_state.get_mut(&peer)
+                    && state
+                        .inflight_backfill_requests
+                        .get(&request_id)
+                        .is_some_and(|pending| {
+                            matches!(
+                                pending.request.feed_key,
+                                Some(crate::network_p2p::BackfillFeed::Addressed { .. })
+                            )
+                        })
+                {
+                    state.record_backfill_request_failed_at(request_id, failure_at);
+                    state.backfill_peer_health.clear_recovery_probe();
+                    state.record_seen_at(failure_at, "backfill_unsupported");
+                    return Ok(NetworkBridgeTick::TransportNotice {
+                        detail: format!(
+                            "backfill_selector_unsupported peer={peer} request_id={request_id}"
+                        ),
+                    });
+                }
                 let pending = self
                     .peer_sync_state
                     .get(&peer)
@@ -2625,8 +2652,17 @@ mod tests {
         let request_id = BackfillRequestId::new(652);
         let failure_at = Instant::now();
         let pending = PendingBackfillRequest {
-            scope: SwarmScope::Group("crew-7".to_owned()),
-            feed_key: Some("crew.chat".to_owned()),
+            request: BackfillRequest {
+                scope: SwarmScope::Group("crew-7".to_owned()),
+                feed_key: Some(crate::network_p2p::BackfillFeed::All(
+                    "crew.chat".to_owned(),
+                )),
+                from_event_seq: 0,
+                head_only: false,
+                limit: BACKFILL_BATCH_EVENTS,
+                exclude_topic_events: false,
+                known_event_ids: Vec::new(),
+            },
             sent_at: failure_at - Duration::from_secs(5),
             timeout: Duration::from_secs(5),
         };

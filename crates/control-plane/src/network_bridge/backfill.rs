@@ -1,5 +1,5 @@
 use super::*;
-use crate::network_p2p::BackfillResponse;
+use crate::network_p2p::{BackfillFeed, BackfillResponse};
 use std::time::{Duration, Instant};
 
 const BACKFILL_HEAD_EVENT_IDS_LIMIT: usize = 8;
@@ -166,24 +166,66 @@ fn backfill_response_for_request_inner(
         .map(String::as_str)
         .collect::<HashSet<_>>();
     let head_started_at = metrics.is_some().then(Instant::now);
-    let (head_event_ids, head_event_seq) = recent_backfill_lane_digest(
-        node,
-        &request.scope,
-        request.feed_key.as_deref(),
-        request.exclude_topic_events,
-        BACKFILL_HEAD_EVENT_IDS_LIMIT,
-    )?;
+    let feed_key = request.feed_key.as_ref().map(BackfillFeed::key);
+    let (head_event_ids, head_event_seq) =
+        if matches!(request.feed_key, Some(BackfillFeed::Addressed { .. })) {
+            (Vec::new(), 0)
+        } else {
+            recent_backfill_lane_digest(
+                node,
+                &request.scope,
+                feed_key,
+                request.exclude_topic_events,
+                BACKFILL_HEAD_EVENT_IDS_LIMIT,
+            )?
+        };
     if let (Some(metrics), Some(started_at)) = (metrics.as_deref_mut(), head_started_at) {
         metrics.head_scan_ms = duration_millis(started_at.elapsed());
     }
 
     if request.head_only {
+        // Head probes walk the already-processed prefix backwards. Bound the
+        // work by scope rows, even for a sparse feed with no matching events.
+        let review = if request.from_event_seq > 0 {
+            let rows = node.store.load_scope_events_before(
+                &scope_label,
+                Some(
+                    request
+                        .from_event_seq
+                        .saturating_add(1)
+                        .min(i64::MAX as u64),
+                ),
+                BACKFILL_KNOWN_EVENT_IDS_LIMIT,
+            )?;
+            let after = if rows.len() < BACKFILL_KNOWN_EVENT_IDS_LIMIT {
+                0
+            } else {
+                rows.last().map_or(0, |(seq, _)| seq.saturating_sub(1))
+            };
+            let mut event_ids = Vec::new();
+            for (_, event) in rows.into_iter().rev() {
+                if event_matches_backfill_lane(
+                    node,
+                    &event,
+                    &request.scope,
+                    feed_key,
+                    request.exclude_topic_events,
+                )? && should_sync_event(node, &event)?
+                {
+                    event_ids.push(event.event_id);
+                }
+            }
+            Some(crate::network_p2p::BackfillWindow { after, event_ids })
+        } else {
+            None
+        };
         return Ok(BackfillResponse {
             scope: request.scope.clone(),
             next_from_event_seq: head_event_seq,
             head_only: true,
-            feed_key: request.feed_key.clone(),
+            feed_key: feed_key.map(str::to_owned),
             head_event_ids,
+            review,
             events: Vec::new(),
         });
     }
@@ -210,6 +252,27 @@ fn backfill_response_for_request_inner(
         for (seq, event) in rows {
             from_event_seq = seq;
             next_from_event_seq = seq;
+            if let Some(BackfillFeed::Addressed {
+                target_agent_id,
+                since_ms,
+                ..
+            }) = &request.feed_key
+            {
+                let crate::types::EventPayload::TopicMessagePosted(topic) = &event.payload else {
+                    continue;
+                };
+                let Some(envelope) = topic.agent_envelope.as_ref() else {
+                    continue;
+                };
+                // An explicit group-wide notice has no individual recipient.
+                let broadcast = envelope.target_agent_id.is_none()
+                    && envelope.transport_profile.as_deref() == Some("wattswarm_mesh_broadcast");
+                if event.created_at < *since_ms
+                    || (!broadcast && envelope.target_agent_id.as_ref() != Some(target_agent_id))
+                {
+                    continue;
+                }
+            }
             let sync_started_at = metrics.is_some().then(Instant::now);
             let should_sync = should_sync_event(node, &event)?;
             if let (Some(metrics), Some(started_at)) = (metrics.as_deref_mut(), sync_started_at) {
@@ -234,7 +297,7 @@ fn backfill_response_for_request_inner(
                 node,
                 &event,
                 &request.scope,
-                request.feed_key.as_deref(),
+                feed_key,
                 request.exclude_topic_events,
             )?;
             if let (Some(metrics), Some(started_at)) = (metrics.as_deref_mut(), lane_started_at) {
@@ -266,8 +329,9 @@ fn backfill_response_for_request_inner(
         scope: request.scope.clone(),
         next_from_event_seq,
         head_only: false,
-        feed_key: request.feed_key.clone(),
+        feed_key: feed_key.map(str::to_owned),
         head_event_ids,
+        review: None,
         events: envelopes,
     })
 }

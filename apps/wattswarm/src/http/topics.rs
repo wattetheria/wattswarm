@@ -278,6 +278,15 @@ pub(crate) async fn topic_subscription_post(
         .map(str::to_owned);
     let active = req.active;
     let agent_envelope = req.agent_envelope;
+    let kind = if agent_envelope
+        .as_ref()
+        .and_then(|e| e.transport_profile.as_deref())
+        == Some("wattswarm_mesh_addressed")
+    {
+        "addressed_messages"
+    } else {
+        "messages"
+    };
     if feed_key.is_empty() {
         return Err(anyhow!("feed_key is required").into());
     }
@@ -332,7 +341,7 @@ pub(crate) async fn topic_subscription_post(
                     subscriber_node_id: subscriber_node_id.clone(),
                     feed_key: feed_key.clone(),
                     scope_hint: scope_hint.clone(),
-                    gossip_kinds: vec!["messages".to_owned()],
+                    gossip_kinds: vec![kind.to_owned()],
                     provider_capabilities: active
                         .then(crate::types::TopicProviderCapabilities::local_history_provider),
                     agent_envelope,
@@ -348,7 +357,7 @@ pub(crate) async fn topic_subscription_post(
             "subscriber_node_id": subscriber_node_id,
             "feed_key": feed_key,
             "scope_hint": scope_hint,
-            "gossip_kinds": ["messages"],
+            "gossip_kinds": [kind],
             "active": active,
             "private_hive_key_share": private_hive_key_share,
         }))

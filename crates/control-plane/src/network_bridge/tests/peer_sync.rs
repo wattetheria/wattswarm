@@ -22,7 +22,7 @@ fn busy_peer_relationship_expires_without_disconnecting_peer() {
 
 /// A bridge service that listens on loopback and publishes that address in its contact
 /// material. The caller holds the env test mutex.
-fn loopback_bridge_service(dir: &Path, seed: [u8; 32]) -> NetworkBridgeService {
+pub(super) fn loopback_bridge_service(dir: &Path, seed: [u8; 32]) -> NetworkBridgeService {
     let _bind = EnvVarGuard::set("WATTSWARM_IROH_BIND_ADDR", Some("127.0.0.1:0"));
     let _direct = EnvVarGuard::set("WATTSWARM_IROH_PUBLISH_DIRECT_ADDRS", Some("true"));
     let mut service = NetworkBridgeService::new(
@@ -694,6 +694,7 @@ fn monitoring_backfill_timeout_and_late_response_are_visible_with_debug() {
                     next_from_event_seq: 0,
                     head_only: true,
                     feed_key: None,
+                    review: None,
                     head_event_ids: Vec::new(),
                     events: Vec::new(),
                 },
@@ -1982,7 +1983,7 @@ fn peer_backfill_cursor_is_tracked_per_scope_and_feed() {
     state.record_backfill_cursor(&scope, None, 5);
     state.record_backfill_cursor(&scope, Some("crew.chat"), 9);
     state.record_backfill_cursor(&scope, None, 3);
-    state.reset_backfill_cursor(&scope, Some("market.chat"));
+    state.record_backfill_cursor(&scope, Some("market.chat"), 0);
 
     assert_eq!(state.backfill_cursor(&scope, None), 5);
     assert_eq!(state.backfill_cursor(&scope, Some("crew.chat")), 9);
@@ -2052,6 +2053,13 @@ fn peer_sync_state_persists_scope_cursor_and_remote_heads() {
     service.record_peer_scope_activity(peer.clone(), &scope);
     service.record_peer_backfill_cursor(peer.clone(), &scope, None, 24);
     service.record_peer_backfill_cursor(peer.clone(), &scope, Some("crew.chat"), 42);
+    let lane = BackfillLaneKey::new(&scope, Some("crew.chat"));
+    service
+        .peer_sync_state
+        .get_mut(&peer)
+        .unwrap()
+        .review_before
+        .insert(lane.clone(), 13);
     service.record_peer_remote_head_event_ids(
         peer.clone(),
         &scope,
@@ -2074,6 +2082,7 @@ fn peer_sync_state_persists_scope_cursor_and_remote_heads() {
     assert!(state.known_scopes.contains(&scope));
     assert_eq!(state.backfill_cursor(&scope, None), 24);
     assert_eq!(state.backfill_cursor(&scope, Some("crew.chat")), 42);
+    assert_eq!(state.review_before.get(&lane), Some(&13));
     assert_eq!(
         state
             .remote_head_event_ids
@@ -2178,6 +2187,7 @@ fn backfill_response_progress_persists_generic_lane_cursor() {
                     next_from_event_seq: 42,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: Vec::new(),
                     events: Vec::new(),
                 },
@@ -2261,6 +2271,7 @@ fn head_only_response_without_gap_does_not_schedule_event_page() {
                     next_from_event_seq: 1,
                     head_only: true,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![local_event.event_id],
                     events: Vec::new(),
                 },
@@ -2304,6 +2315,10 @@ fn head_only_response_with_unknown_head_schedules_one_event_page() {
                     next_from_event_seq: 42,
                     head_only: true,
                     feed_key: None,
+                    review: Some(crate::network_p2p::BackfillWindow {
+                        after: 41,
+                        event_ids: vec!["missing-event".to_owned()],
+                    }),
                     head_event_ids: vec!["missing-event".to_owned()],
                     events: Vec::new(),
                 },
@@ -2318,7 +2333,16 @@ fn head_only_response_with_unknown_head_schedules_one_event_page() {
     ));
     let state = &service.peer_sync_state[&peer];
     assert_eq!(state.inflight_backfills(), 1);
-    assert_eq!(state.backfill_cursor(&scope, None), 0);
+    assert_eq!(state.backfill_cursor(&scope, None), 42);
+    let request = &state
+        .inflight_backfill_requests
+        .values()
+        .next()
+        .unwrap()
+        .request;
+    assert_eq!(request.from_event_seq, 41);
+    assert_eq!(request.limit, 1);
+    assert!(!request.head_only);
 }
 
 #[test]
@@ -2334,6 +2358,7 @@ fn peer_sync_state_migrates_legacy_json_to_db() {
             backfill_cursors: vec![PersistedBackfillCursorRecord {
                 lane: BackfillLaneKey::new(&scope, Some("crew.chat")),
                 cursor: 51,
+                review_before: None,
             }],
             remote_heads: vec![PersistedBackfillRemoteHeadRecord {
                 lane: BackfillLaneKey::new(&scope, Some("crew.chat")),
@@ -2709,6 +2734,91 @@ fn peer_sync_allows_only_one_inflight_request_per_lane() {
 
     assert!(state.has_inflight_backfill_lane(&scope, Some("crew.chat")));
     assert!(!state.has_inflight_backfill_lane(&scope, Some("crew.tasks")));
+}
+
+#[test]
+fn unsupported_addressed_request_does_not_interrupt_private_backfill() {
+    use crate::network_p2p::BackfillFeed;
+    #[derive(Debug, Deserialize)]
+    struct StringKeyRequest {
+        #[serde(rename = "feed_key")]
+        _key: Option<String>,
+    }
+
+    let mut node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let mut service = NetworkBridgeService::new(
+        test_network_node(NetworkP2pConfig::default()).unwrap(),
+        &[SwarmScope::Global],
+        &NetworkProtocolParams::default(),
+    )
+    .unwrap();
+    let peer = random_network_node_id();
+    service.mark_peer_connected(peer.clone());
+    let now = Instant::now();
+    let scope = SwarmScope::Group("public".into());
+    let request = BackfillRequest {
+        scope: scope.clone(),
+        from_event_seq: 0,
+        limit: BACKFILL_BATCH_EVENTS,
+        head_only: false,
+        feed_key: Some(BackfillFeed::Addressed {
+            feed_key: "crew.chat".into(),
+            target_agent_id: "did:key:me".into(),
+            since_ms: 1,
+        }),
+        exclude_topic_events: false,
+        known_event_ids: vec![],
+    };
+    let decode_error =
+        serde_json::from_slice::<StringKeyRequest>(&serde_json::to_vec(&request).unwrap())
+            .unwrap_err();
+    let request_id = BackfillRequestId::new(981);
+    let dm_id = BackfillRequestId::new(982);
+    let state = service.peer_sync_state.get_mut(&peer).unwrap();
+    state.record_sent_backfill(request_id, request, now, BACKFILL_TIMEOUT_FALLBACK);
+    state.record_pending_backfill(
+        dm_id,
+        SwarmScope::Group("dm-one".into()),
+        Some(crate::control::PRIVATE_DM_FEED_KEY.into()),
+        now,
+    );
+    let tick = service
+        .process_runtime_event(
+            &mut node,
+            NetworkRuntimeEvent::BackfillOutboundFailure {
+                peer: peer.clone(),
+                request_id,
+                error: format!("decode iroh control request: {decode_error}"),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(tick, NetworkBridgeTick::TransportNotice {detail} if detail.contains("selector_unsupported"))
+    );
+    let state = &service.peer_sync_state[&peer];
+    assert!(service.connected_peers.contains(&peer));
+    assert!(!service.peer_reconnect_state.contains_key(&peer));
+    assert!(state.inflight_backfill_requests.contains_key(&dm_id));
+    assert_eq!(state.backfill_failures, 0);
+    assert!(state.backfill_peer_available_at(now));
+    assert!(!state.backfill_lane_available_at(&scope, Some("crew.chat"), now));
+    let private = BackfillLaneKey::new(&SwarmScope::Group("dm-room".into()), Some("private.chat"));
+    assert!(
+        service
+            .dispatch_backfill_lane(&peer, &node, &private, true, Instant::now())
+            .unwrap()
+    );
+    let pending = service.peer_sync_state[&peer]
+        .inflight_backfill_requests
+        .values()
+        .find(|pending| pending.lane_key() == private)
+        .unwrap();
+    assert!(matches!(
+        pending.request.feed_key,
+        Some(BackfillFeed::All(_))
+    ));
+    serde_json::from_slice::<StringKeyRequest>(&serde_json::to_vec(&pending.request).unwrap())
+        .unwrap();
 }
 
 #[test]

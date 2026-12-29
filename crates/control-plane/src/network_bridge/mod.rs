@@ -445,7 +445,7 @@ fn feed_subscription_gossip_kinds(raw_kinds: &[String]) -> Vec<GossipKind> {
     for raw in raw_kinds {
         let kind = match raw.trim() {
             "events" => GossipKind::Events,
-            "messages" => GossipKind::Messages,
+            "messages" | "addressed_messages" => GossipKind::Messages,
             "rules" => GossipKind::Rules,
             "checkpoints" => GossipKind::Checkpoints,
             "summaries" => GossipKind::Summaries,
@@ -598,6 +598,8 @@ struct PeerSyncState {
     next_retry_at: Instant,
     known_scopes: HashSet<SwarmScope>,
     backfill_cursors: HashMap<BackfillLaneKey, u64>,
+    // Audit only the prefix inherited at startup, never rewind the live cursor.
+    review_before: HashMap<BackfillLaneKey, u64>,
     remote_head_event_ids: HashMap<BackfillLaneKey, Vec<String>>,
     backfill_lane_health: HashMap<BackfillLaneKey, BackfillCooldownHealth>,
     backfill_peer_health: BackfillCooldownHealth,
@@ -680,15 +682,21 @@ struct BackfillCooldownEvent {
 
 #[derive(Debug, Clone)]
 struct PendingBackfillRequest {
-    scope: SwarmScope,
-    feed_key: Option<String>,
+    request: BackfillRequest,
     sent_at: Instant,
     timeout: Duration,
 }
 
 impl PendingBackfillRequest {
+    fn feed_key(&self) -> Option<&str> {
+        self.request
+            .feed_key
+            .as_ref()
+            .map(crate::network_p2p::BackfillFeed::key)
+    }
+
     fn lane_key(&self) -> BackfillLaneKey {
-        BackfillLaneKey::new(&self.scope, self.feed_key.as_deref())
+        BackfillLaneKey::new(&self.request.scope, self.feed_key())
     }
 }
 
@@ -763,6 +771,7 @@ impl PeerSyncState {
             next_retry_at: now,
             known_scopes: HashSet::new(),
             backfill_cursors: HashMap::new(),
+            review_before: HashMap::new(),
             remote_head_event_ids: HashMap::new(),
             backfill_lane_health: HashMap::new(),
             backfill_peer_health: BackfillCooldownHealth::new(),
@@ -836,6 +845,7 @@ impl PeerSyncState {
         );
     }
 
+    #[cfg(test)]
     fn record_pending_backfill_with_timeout(
         &mut self,
         request_id: BackfillRequestId,
@@ -844,20 +854,36 @@ impl PeerSyncState {
         sent_at: Instant,
         timeout: Duration,
     ) {
+        let request = BackfillRequest {
+            scope,
+            from_event_seq: 0,
+            limit: BACKFILL_BATCH_EVENTS,
+            head_only: false,
+            exclude_topic_events: feed_key.is_none(),
+            feed_key: feed_key.map(crate::network_p2p::BackfillFeed::All),
+            known_event_ids: vec![],
+        };
+        self.record_sent_backfill(request_id, request, sent_at, timeout);
+    }
+
+    fn record_sent_backfill(
+        &mut self,
+        request_id: BackfillRequestId,
+        request: BackfillRequest,
+        sent_at: Instant,
+        timeout: Duration,
+    ) {
         self.backfill_peer_health.claim_request_at(sent_at);
-        let lane = BackfillLaneKey::new(&scope, feed_key.as_deref());
+        let pending = PendingBackfillRequest {
+            request,
+            sent_at,
+            timeout,
+        };
+        let lane = pending.lane_key();
         if let Some(health) = self.backfill_lane_health.get_mut(&lane) {
             health.claim_request_at(sent_at);
         }
-        self.inflight_backfill_requests.insert(
-            request_id,
-            PendingBackfillRequest {
-                scope,
-                feed_key,
-                sent_at,
-                timeout,
-            },
-        );
+        self.inflight_backfill_requests.insert(request_id, pending);
     }
 
     fn backfill_peer_available_at(&self, now: Instant) -> bool {
@@ -971,11 +997,6 @@ impl PeerSyncState {
         *cursor = (*cursor).max(next_from_event_seq);
     }
 
-    fn reset_backfill_cursor(&mut self, scope: &SwarmScope, feed_key: Option<&str>) {
-        self.backfill_cursors
-            .insert(BackfillLaneKey::new(scope, feed_key), 0);
-    }
-
     fn record_remote_head_event_ids(
         &mut self,
         scope: &SwarmScope,
@@ -993,6 +1014,9 @@ impl PeerSyncState {
 struct PersistedBackfillCursorRecord {
     lane: BackfillLaneKey,
     cursor: u64,
+    // Missing on existing databases: review the saved prefix once on upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_before: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1572,6 +1596,9 @@ impl NetworkBridgeService {
             )
             .unwrap_or_default()
             {
+                if let Some(before) = cursor.review_before {
+                    state.review_before.insert(cursor.lane.clone(), before);
+                }
                 state.backfill_cursors.insert(cursor.lane, cursor.cursor);
             }
             for head in serde_json::from_str::<Vec<PersistedBackfillRemoteHeadRecord>>(
@@ -1785,6 +1812,7 @@ fn peer_sync_state_record(
         .map(|(lane, cursor)| PersistedBackfillCursorRecord {
             lane: lane.clone(),
             cursor: *cursor,
+            review_before: state.review_before.get(lane).copied(),
         })
         .collect::<Vec<_>>();
     backfill_cursors.sort_by_key(|entry| {

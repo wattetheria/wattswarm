@@ -394,7 +394,12 @@ impl Node {
         if payload.gossip_kinds.iter().any(|kind| {
             !matches!(
                 kind.as_str(),
-                "events" | "messages" | "rules" | "checkpoints" | "summaries"
+                "events"
+                    | "messages"
+                    | "addressed_messages"
+                    | "rules"
+                    | "checkpoints"
+                    | "summaries"
             )
         }) {
             return Err(

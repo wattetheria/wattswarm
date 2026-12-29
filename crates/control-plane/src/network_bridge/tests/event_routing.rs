@@ -245,6 +245,7 @@ fn backfill_task_claimed_delivers_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![claim_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -361,6 +362,7 @@ fn backfill_unrelated_task_claim_skips_local_agent_event() {
                     next_from_event_seq: 2,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![
                         task_created_event.event_id.clone(),
                         claim_event.event_id.clone(),
@@ -504,6 +506,7 @@ fn backfill_completion_decision_delivers_to_local_claimer_without_target_envelop
                     next_from_event_seq: 2,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![
                         task_created_event.event_id.clone(),
                         completion_decision_event.event_id.clone(),
@@ -589,6 +592,7 @@ fn backfill_unsubscribed_topic_message_skips_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![remote_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -603,6 +607,242 @@ fn backfill_unsubscribed_topic_message_skips_local_agent_event() {
     let records =
         crate::control::load_agent_event_records_state(&state_dir).expect("agent event records");
     assert!(records.is_empty(), "{records:?}");
+}
+
+#[test]
+fn addressed_history_only_transfers_new_mentions_and_uses_normal_agent_delivery() {
+    let dir = temp_startup_dir("addressed-topic");
+    let local = NodeIdentity::random();
+    let remote = NodeIdentity::random();
+    let members = membership_with_roles(&[local.node_id(), remote.node_id()]);
+    let mut node = Node::new(local, PgStore::open_in_memory().unwrap(), members.clone()).unwrap();
+    let mut provider = Node::new(remote, PgStore::open_in_memory().unwrap(), members).unwrap();
+    let scope = SwarmScope::Group("crew-7".into());
+    let key = "crew.chat";
+    let mut service =
+        test_event_routing_service(&dir, [145; 32], &[SwarmScope::Global, scope.clone()]);
+    let start = 1_800_000_000_000;
+    let subscriber = node.node_id();
+    let subscription = |kind: &str, active| {
+        crate::types::EventPayload::FeedSubscriptionUpdated(
+            crate::types::FeedSubscriptionUpdatedPayload {
+                network_id: "default".into(),
+                subscriber_node_id: subscriber.clone(),
+                feed_key: key.into(),
+                scope_hint: scope_hint_label(&scope),
+                gossip_kinds: vec![kind.into()],
+                provider_capabilities: None,
+                active,
+                agent_envelope: None,
+            },
+        )
+    };
+    // Switch modes after the offline mention, without leaving the channel.
+    node.emit_at(1, subscription("messages", true), start)
+        .unwrap();
+    node.emit_at(1, subscription("addressed_messages", true), start + 5)
+        .unwrap();
+    assert!(service.backfill_feed(&node, &scope, key).unwrap().is_none());
+    update_network_permission_runtime_state(
+        &dir,
+        &NetworkPermissionCheckpoint {
+            network_id: "default".into(),
+            node_id: node.node_id(),
+            agent_did: "did:key:ztarget".into(),
+            permission_status: "active".into(),
+            network_status: "running".into(),
+            revision: 1,
+            credential_id: None,
+            credential_hash: None,
+            credential_expires_at_ms: None,
+            credential_trust_anchor: None,
+            last_error: None,
+            updated_at_ms: start,
+        },
+    );
+    let feed = service.backfill_feed(&node, &scope, key).unwrap().unwrap();
+    assert_eq!(
+        feed,
+        crate::network_p2p::BackfillFeed::Addressed {
+            feed_key: key.into(),
+            target_agent_id: "did:key:ztarget".into(),
+            since_ms: start
+        }
+    );
+    let mut request = BackfillRequest {
+        scope: scope.clone(),
+        feed_key: Some(feed),
+        from_event_seq: 0,
+        limit: 8,
+        head_only: false,
+        exclude_topic_events: false,
+        known_event_ids: vec![],
+    };
+    let encoded = serde_json::to_value(&request).unwrap();
+    assert!(encoded["feed_key"].is_object());
+    request = serde_json::from_value(encoded).unwrap();
+    let mut ids = Vec::new();
+    for (i, text) in [
+        "before subscription",
+        "ordinary",
+        "other agent",
+        "addressed",
+        "ordinary",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let content = json!({"text":text});
+        let mut envelope = raw_agent_envelope_to_protocol(&signed_test_agent_envelope(
+            &provider.node_id(),
+            &node.node_id(),
+            "board.message.publish",
+            &content,
+        ));
+        if i == 2 {
+            envelope.target_agent_id = Some("did:key:other".into());
+        }
+        let event = provider
+            .emit_at(
+                1,
+                crate::types::EventPayload::TopicMessagePosted(
+                    crate::types::TopicMessagePostedPayload {
+                        network_id: "default".into(),
+                        feed_key: key.into(),
+                        scope_hint: scope_hint_label(&scope),
+                        content_ref: sample_topic_content_ref(
+                            &format!("sha256:{i}"),
+                            &provider.node_id(),
+                        ),
+                        local_content_cache: Some(content),
+                        reply_to_message_id: None,
+                        agent_envelope: (*text != "ordinary").then_some(envelope),
+                    },
+                ),
+                start - 1 + i as u64,
+            )
+            .unwrap();
+        ids.push(event.event_id);
+    }
+    let response = backfill_response_for_request(&provider, "provider", &request, 32, 64).unwrap();
+    assert_eq!(response.events.len(), 1);
+    assert_eq!(response.events[0].event.event_id, ids[3]);
+    assert!(response.head_event_ids.is_empty());
+    request.from_event_seq = response.next_from_event_seq;
+    assert_eq!(request.from_event_seq, provider.head_seq().unwrap());
+    assert!(
+        backfill_response_for_request(&provider, "provider", &request, 32, 64)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    let peer = random_network_node_id();
+    for round in 1..=2 {
+        service
+            .process_runtime_event(
+                &mut node,
+                NetworkRuntimeEvent::BackfillResponse {
+                    peer: peer.clone(),
+                    request_id: BackfillRequestId::new(round),
+                    response: response.clone(),
+                },
+            )
+            .unwrap();
+    }
+    let records = crate::control::load_agent_event_records_state(&dir).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].payload["message_id"], ids[3]);
+    assert_eq!(
+        records[0].target_agent_id.as_deref(),
+        Some("did:key:ztarget")
+    );
+
+    // Once online, the original signed chat path wakes the same executor.
+    let content = json!({"text":"live"});
+    let envelope = raw_agent_envelope_to_protocol(&signed_test_agent_envelope(
+        &provider.node_id(),
+        &node.node_id(),
+        "board.message.publish",
+        &content,
+    ));
+    let live = provider
+        .emit_at(
+            1,
+            crate::types::EventPayload::TopicMessagePosted(
+                crate::types::TopicMessagePostedPayload {
+                    network_id: "default".into(),
+                    feed_key: key.into(),
+                    scope_hint: scope_hint_label(&scope),
+                    content_ref: sample_topic_content_ref("sha256:live", &provider.node_id()),
+                    local_content_cache: Some(content),
+                    reply_to_message_id: None,
+                    agent_envelope: Some(envelope),
+                },
+            ),
+            start + 10,
+        )
+        .unwrap();
+    assert_eq!(
+        event_transport_route(&provider, &live)
+            .unwrap()
+            .unwrap()
+            .scope,
+        scope
+    );
+    service
+        .process_runtime_event(
+            &mut node,
+            NetworkRuntimeEvent::Gossip {
+                propagation_source: peer.clone(),
+                message: GossipMessage::Chat(EventEnvelope {
+                    scope: scope.clone(),
+                    event: live.clone(),
+                    content_source_node_id: None,
+                }),
+            },
+        )
+        .unwrap();
+    let records = crate::control::load_agent_event_records_state(&dir).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .any(|record| record.payload["message_id"] == live.event_id)
+    );
+    let replay = backfill_response_for_request(&provider, "provider", &request, 32, 64).unwrap();
+    assert_eq!(replay.events.len(), 1);
+    service
+        .process_runtime_event(
+            &mut node,
+            NetworkRuntimeEvent::BackfillResponse {
+                peer,
+                request_id: BackfillRequestId::new(3),
+                response: replay,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        crate::control::load_agent_event_records_state(&dir)
+            .unwrap()
+            .len(),
+        2
+    );
+    node.emit_at(1, subscription("messages", false), start + 11)
+        .unwrap();
+    node.emit_at(1, subscription("addressed_messages", true), start + 20)
+        .unwrap();
+    request.feed_key = service.backfill_feed(&node, &scope, key).unwrap();
+    assert!(matches!(
+        request.feed_key,
+        Some(crate::network_p2p::BackfillFeed::Addressed { since_ms, .. }) if since_ms == start + 20
+    ));
+    request.from_event_seq = 0;
+    assert!(
+        backfill_response_for_request(&provider, "provider", &request, 32, 64)
+            .unwrap()
+            .events
+            .is_empty()
+    );
 }
 
 #[test]
@@ -659,6 +899,7 @@ fn backfill_subscribed_topic_message_delivers_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![remote_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -744,6 +985,7 @@ fn backfill_encrypted_private_hive_topic_skips_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: Some(feed_key.to_owned()),
+                    review: None,
                     head_event_ids: vec![remote_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -861,6 +1103,7 @@ fn backfill_encrypted_private_hive_topic_records_decrypt_diagnostic() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: Some(feed_key.to_owned()),
+                    review: None,
                     head_event_ids: vec![remote_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -1919,6 +2162,7 @@ fn backfill_private_dm_topic_delivers_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: Some(crate::control::PRIVATE_DM_FEED_KEY.to_owned()),
+                    review: None,
                     head_event_ids: vec![remote_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -2075,6 +2319,7 @@ fn backfill_self_authored_private_dm_topic_skips_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: Some(crate::control::PRIVATE_DM_FEED_KEY.to_owned()),
+                    review: None,
                     head_event_ids: vec![local_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,
@@ -2533,6 +2778,7 @@ fn backfill_agent_payment_event_delivers_local_agent_event() {
                     next_from_event_seq: 1,
                     head_only: false,
                     feed_key: None,
+                    review: None,
                     head_event_ids: vec![payment_event.event_id.clone()],
                     events: vec![EventEnvelope {
                         scope,

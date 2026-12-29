@@ -12,10 +12,10 @@ use wattswarm_protocol::types::{Event, NetworkProtocolParams};
 use wattswarm_protocol::types::{EventKind, EventPayload};
 
 pub use substrate::{
-    BackfillResponseChannel, ContactMaterialResponseChannel, GossipKind, NetworkAddress,
-    NetworkNodeId, NetworkRuntimeObservabilitySnapshot, PeerDiscoverySourceKind,
-    PeerHandshakeMetadata, PeerMetadata, PeerRelationshipResponseChannel, RawAgentEnvelope,
-    RawContactMaterial, RawContactMaterialRequest, RawContactMaterialResponse,
+    BackfillFeed, BackfillResponseChannel, BackfillWindow, ContactMaterialResponseChannel,
+    GossipKind, NetworkAddress, NetworkNodeId, NetworkRuntimeObservabilitySnapshot,
+    PeerDiscoverySourceKind, PeerHandshakeMetadata, PeerMetadata, PeerRelationshipResponseChannel,
+    RawAgentEnvelope, RawContactMaterial, RawContactMaterialRequest, RawContactMaterialResponse,
     RawPeerRelationshipAction, RawSourceAgentCard, RuntimeDiagnostic, SwarmScope, TopicCatalog,
     TopicNamespace, TrafficGuardPeerHealth, diagnostic_error_is_timeout, sanitize_segment,
 };
@@ -90,6 +90,8 @@ pub struct BackfillResponse {
     pub feed_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub head_event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<BackfillWindow>,
     pub events: Vec<EventEnvelope>,
 }
 
@@ -590,6 +592,7 @@ impl NetworkRuntime {
                 head_only: response.head_only,
                 feed_key: response.feed_key,
                 head_event_ids: response.head_event_ids,
+                review: response.review,
                 items,
             },
         )
@@ -834,6 +837,7 @@ fn decode_backfill_response(response: RawBackfillResponse) -> Result<BackfillRes
         head_only: response.head_only,
         feed_key: response.feed_key,
         head_event_ids: response.head_event_ids,
+        review: response.review,
         events,
     })
 }
@@ -963,6 +967,7 @@ mod tests {
             next_from_event_seq: 2,
             head_only: false,
             feed_key: None,
+            review: None,
             head_event_ids: Vec::new(),
             items: vec![envelope.encode_json().unwrap()],
         })
