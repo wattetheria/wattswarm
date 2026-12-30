@@ -983,6 +983,11 @@ fn run_background_network_service_with_hook(
     record_startup_step(state_dir, "create_bridge_service.begin");
     let mut service = NetworkBridgeService::new(network_node, &scopes, &protocol_params)
         .context("network bridge startup create bridge service")?;
+    if let Ok(genesis) = NetworkNodeId::new(verified_protocol_params.genesis_node_id.clone())
+        && genesis != service.local_peer_id()
+    {
+        service.remember_global_backfill_provider(genesis);
+    }
     record_startup_step(state_dir, "create_bridge_service.end");
     record_startup_step(state_dir, "subscribe_dynamic_scopes.begin");
     for (scope, gossip_kinds) in dynamic_subscriptions {

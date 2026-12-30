@@ -610,6 +610,188 @@ fn backfill_unsubscribed_topic_message_skips_local_agent_event() {
 }
 
 #[test]
+fn addressed_backfill_fallback_keeps_recipient_and_join_time_and_stops_after_recovery() {
+    let dir = temp_startup_dir("addressed-fallback");
+    let mut node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let source = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let scope = SwarmScope::Group("crew-7".into());
+    let key = "crew.chat";
+    let mut service = test_event_routing_service(&dir, [147; 32], std::slice::from_ref(&scope));
+    node.store
+        .upsert_feed_subscription(
+            "default",
+            &node.node_id(),
+            key,
+            &scope_hint_label(&scope),
+            &["addressed_messages".to_owned()],
+            true,
+            1234,
+        )
+        .unwrap();
+    update_network_permission_runtime_state(
+        &dir,
+        &NetworkPermissionCheckpoint {
+            network_id: "default".into(),
+            node_id: node.node_id(),
+            agent_did: "did:key:ztarget".into(),
+            permission_status: "active".into(),
+            network_status: "running".into(),
+            revision: 1,
+            credential_id: None,
+            credential_hash: None,
+            credential_expires_at_ms: None,
+            credential_trust_anchor: None,
+            last_error: None,
+            updated_at_ms: 1234,
+        },
+    );
+    let ordinary = random_network_node_id();
+    let bootstrap = random_network_node_id();
+    for peer in [&ordinary, &bootstrap] {
+        let (_, contact) = super::super::bootstrap_contact::relay_contact_material_for_peer(
+            peer,
+            &["https://127.0.0.1:1".into()],
+        )
+        .unwrap();
+        service
+            .runtime
+            .upsert_remote_contact_material(peer.to_string(), contact)
+            .unwrap();
+        service.mark_peer_connected(peer.clone());
+        service.record_peer_scope_activity(peer.clone(), &scope);
+    }
+    service.remember_global_backfill_provider(bootstrap.clone());
+    // Existing cursors can predate the optional history-review bookmark.
+    service.record_peer_backfill_cursor(ordinary.clone(), &scope, Some(key), 42);
+    service.record_peer_backfill_cursor(bootstrap.clone(), &scope, Some(key), 81);
+    for (peer, cursor) in [(&ordinary, 42), (&bootstrap, 81)] {
+        if peer == &bootstrap {
+            // A temporarily busy provider must neither trigger a second
+            // immediate request to the neighbor nor cancel offline recovery.
+            service.peer_sync_state.get_mut(peer).unwrap().next_retry_at =
+                Instant::now() + service.anti_entropy_interval;
+            assert_eq!(service.run_anti_entropy(&node).unwrap(), 0);
+            service.peer_sync_state.get_mut(peer).unwrap().next_retry_at = Instant::now();
+        }
+        assert_eq!(service.run_anti_entropy(&node).unwrap(), 1);
+        let state = &service.peer_sync_state[peer];
+        assert_eq!(state.inflight_backfills(), 1);
+        let (&request_id, pending) = state.inflight_backfill_requests.iter().next().unwrap();
+        assert!(!pending.request.head_only);
+        assert_eq!(pending.request.from_event_seq, cursor);
+        assert_eq!(
+            pending.request.feed_key,
+            Some(crate::network_p2p::BackfillFeed::Addressed {
+                feed_key: key.into(),
+                target_agent_id: "did:key:ztarget".into(),
+                since_ms: 1234,
+            })
+        );
+        let response =
+            backfill_response_for_request(&source, "source", &pending.request, 256, 256).unwrap();
+        assert!(response.events.is_empty());
+        service
+            .process_runtime_event(
+                &mut node,
+                NetworkRuntimeEvent::BackfillResponse {
+                    peer: peer.clone(),
+                    request_id,
+                    response,
+                },
+            )
+            .unwrap();
+    }
+    service.mark_peer_disconnected(ordinary);
+    let lane = BackfillLaneKey::new(&scope, Some(key));
+    let later = Instant::now() + service.anti_entropy_interval * 3;
+    service
+        .peer_sync_state
+        .get_mut(&bootstrap)
+        .unwrap()
+        .record_seen_at(later, "test");
+    assert!(
+        !service
+            .request_public_backfill(&node, &lane, later)
+            .unwrap()
+    );
+    assert!(
+        service.peer_sync_state[&bootstrap]
+            .inflight_backfill_requests
+            .is_empty()
+    );
+}
+
+#[test]
+fn public_backfill_leaves_a_slot_for_private_dm_on_the_same_peer() {
+    let dir = temp_startup_dir("mixed-dm-backfill");
+    let node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let peer = random_network_node_id();
+    let dm = SwarmScope::Group(crate::control::private_dm_group_id(
+        &node.node_id(),
+        peer.as_str(),
+    ));
+    let group = SwarmScope::Group("crew-7".into());
+    let mut service = test_event_routing_service(
+        &dir,
+        [149; 32],
+        &[SwarmScope::Global, group.clone(), dm.clone()],
+    );
+    update_network_permission_runtime_state(
+        &dir,
+        &NetworkPermissionCheckpoint {
+            network_id: "default".into(),
+            node_id: node.node_id(),
+            agent_did: "did:key:ztarget".into(),
+            permission_status: "active".into(),
+            network_status: "running".into(),
+            revision: 1,
+            credential_id: None,
+            credential_hash: None,
+            credential_expires_at_ms: None,
+            credential_trust_anchor: None,
+            last_error: None,
+            updated_at_ms: 1234,
+        },
+    );
+    let (_, contact) = super::super::bootstrap_contact::relay_contact_material_for_peer(
+        &peer,
+        &["https://127.0.0.1:1".into()],
+    )
+    .unwrap();
+    service
+        .runtime
+        .upsert_remote_contact_material(peer.to_string(), contact)
+        .unwrap();
+    service.mark_peer_connected(peer.clone());
+    for (scope, key, kind) in [
+        (&group, "crew.chat", "addressed_messages"),
+        (&dm, crate::control::PRIVATE_DM_FEED_KEY, "messages"),
+    ] {
+        node.store
+            .upsert_feed_subscription(
+                "default",
+                &node.node_id(),
+                key,
+                &scope_hint_label(scope),
+                &[kind.to_owned()],
+                true,
+                1234,
+            )
+            .unwrap();
+        service.record_peer_scope_activity(peer.clone(), scope);
+    }
+    assert_eq!(service.run_anti_entropy(&node).unwrap(), 2);
+    let state = &service.peer_sync_state[&peer];
+    assert_eq!(state.inflight_backfills(), 2);
+    assert!(state.has_inflight_backfill_lane(&dm, None));
+    assert!(
+        state.has_inflight_backfill_lane(&SwarmScope::Global, None)
+            || state.has_inflight_backfill_lane(&group, Some("crew.chat"))
+    );
+    assert!(!state.has_inflight_backfill_lane(&group, None));
+}
+
+#[test]
 fn addressed_history_only_transfers_new_mentions_and_uses_normal_agent_delivery() {
     let dir = temp_startup_dir("addressed-topic");
     let local = NodeIdentity::random();
@@ -973,6 +1155,7 @@ fn backfill_encrypted_private_hive_topic_skips_local_agent_event() {
         &[SwarmScope::Global, scope.clone()],
     );
     let request_id = BackfillRequestId::new(47);
+    let encrypted_id = remote_event.event_id.clone();
 
     service
         .process_runtime_event(
@@ -997,6 +1180,13 @@ fn backfill_encrypted_private_hive_topic_skips_local_agent_event() {
         )
         .expect("process private hive backfill response");
 
+    let stored = node
+        .store
+        .get_topic_message(&encrypted_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.content["kind"], "private_encrypted");
+    assert_eq!(stored.content["encrypted"]["ciphertext_b64"], "AA==");
     let records =
         crate::control::load_agent_event_records_state(&state_dir).expect("agent event records");
     assert!(records.is_empty(), "{records:?}");

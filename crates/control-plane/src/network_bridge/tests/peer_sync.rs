@@ -1015,7 +1015,82 @@ fn smarter_backfill_prefers_peer_with_known_scope_activity() {
 }
 
 #[test]
-fn global_backfill_requires_provider_and_scoped_backfill_requires_known_scope() {
+fn public_backfill_spreads_load_and_fails_over_one_provider_at_a_time() {
+    let providers = [
+        random_network_node_id(),
+        random_network_node_id(),
+        random_network_node_id(),
+    ];
+    let lane = BackfillLaneKey::new(&SwarmScope::Global, None);
+    let mut counts = [0u32; 3];
+    for _ in 0..600 {
+        let reader = random_network_node_id();
+        let first = providers
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| NetworkBridgeService::provider_rank(&reader, &lane, p))
+            .unwrap()
+            .0;
+        counts[first] += 1;
+    }
+    assert!(counts.iter().all(|n| (100..300).contains(n)), "{counts:?}");
+
+    let mut service = NetworkBridgeService::new(
+        test_network_node(NetworkP2pConfig::default()).unwrap(),
+        &[SwarmScope::Global],
+        &NetworkProtocolParams::default(),
+    )
+    .unwrap();
+    let node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let ordinary = random_network_node_id();
+    for peer in providers.iter().chain([&ordinary]) {
+        let (_, contact) = super::super::bootstrap_contact::relay_contact_material_for_peer(
+            peer,
+            &["https://127.0.0.1:1".into()],
+        )
+        .unwrap();
+        service
+            .runtime
+            .upsert_remote_contact_material(peer.to_string(), contact)
+            .unwrap();
+        service.mark_peer_connected(peer.clone());
+        if peer != &ordinary {
+            service.remember_global_backfill_provider(peer.clone());
+        }
+    }
+    service.record_peer_scope_activity(ordinary.clone(), &SwarmScope::Global);
+    for peer in &providers {
+        assert!(!service.request_backfill_for_peer_now(peer, &node).unwrap());
+    }
+    let mut expected = providers.to_vec();
+    expected.sort_by_key(|p| {
+        std::cmp::Reverse(NetworkBridgeService::provider_rank(
+            &service.local_peer_id(),
+            &lane,
+            p,
+        ))
+    });
+    for peer in std::iter::once(&ordinary).chain(expected.iter()) {
+        assert_eq!(service.run_anti_entropy(&node).unwrap(), 1);
+        assert_eq!(service.peer_sync_state[peer].inflight_backfills(), 1);
+        assert_eq!(service.run_anti_entropy(&node).unwrap(), 0);
+        let pending = service
+            .peer_sync_state
+            .get_mut(peer)
+            .unwrap()
+            .inflight_backfill_requests
+            .values_mut()
+            .next()
+            .unwrap();
+        assert!(pending.request.head_only);
+        pending.sent_at = Instant::now() - pending.timeout;
+        assert_eq!(service.expire_stale_backfill_requests(Instant::now()), 1);
+    }
+    assert_eq!(service.run_anti_entropy(&node).unwrap(), 0);
+}
+
+#[test]
+fn global_backfill_prefers_connected_neighbors_but_group_requires_known_scope() {
     let dir = temp_startup_dir("backfill-peer-unknown-scope");
     std::fs::write(dir.join("node_seed.hex"), hex::encode([44_u8; 32])).expect("write seed");
     ensure_test_relay_urls(&dir);
@@ -1050,7 +1125,7 @@ fn global_backfill_requires_provider_and_scoped_backfill_requires_known_scope() 
 
     assert_eq!(
         service.preferred_backfill_peer_for_scope(&SwarmScope::Global, now),
-        None
+        Some(peer.clone())
     );
     assert_eq!(
         service.scopes_to_request_for_peer(&peer),

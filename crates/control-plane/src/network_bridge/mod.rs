@@ -445,7 +445,7 @@ fn feed_subscription_gossip_kinds(raw_kinds: &[String]) -> Vec<GossipKind> {
     for raw in raw_kinds {
         let kind = match raw.trim() {
             "events" => GossipKind::Events,
-            "messages" | "addressed_messages" => GossipKind::Messages,
+            "messages" | "addressed_messages" | "full_messages" => GossipKind::Messages,
             "rules" => GossipKind::Rules,
             "checkpoints" => GossipKind::Checkpoints,
             "summaries" => GossipKind::Summaries,
@@ -1428,6 +1428,18 @@ pub struct NetworkBridgeObservabilitySnapshot {
     pub execution_set_health: NetworkBridgeExecutionSetHealth,
 }
 
+// One recovery per public feed, not one timer per provider. Cursors remain
+// per peer: a sequence number is only meaningful at the peer that issued it.
+#[derive(Default)]
+struct PublicBackfill {
+    checked: bool,
+    fallback: bool,
+    tried: HashSet<NetworkNodeId>,
+    missing: HashSet<String>,
+    resume: Option<NetworkNodeId>,
+    next_check: Option<Instant>,
+}
+
 pub struct NetworkBridgeService {
     runtime: NetworkRuntime,
     tokio_runtime: Runtime,
@@ -1437,6 +1449,9 @@ pub struct NetworkBridgeService {
     peer_sync_state: HashMap<NetworkNodeId, PeerSyncState>,
     connected_peers: HashSet<NetworkNodeId>,
     global_backfill_providers: HashSet<NetworkNodeId>,
+    public_backfills: HashMap<BackfillLaneKey, PublicBackfill>,
+    addressed_only_scopes: HashSet<SwarmScope>,
+    subscriptions_dirty: bool,
     known_peer_addrs: HashMap<NetworkNodeId, NetworkAddress>,
     peer_reconnect_state: HashMap<NetworkNodeId, PeerReconnectState>,
     abandoned_reconnect_peers: HashSet<NetworkNodeId>,
@@ -1500,6 +1515,9 @@ impl NetworkBridgeService {
             peer_sync_state: HashMap::new(),
             connected_peers: HashSet::new(),
             global_backfill_providers,
+            public_backfills: HashMap::new(),
+            addressed_only_scopes: HashSet::new(),
+            subscriptions_dirty: true,
             known_peer_addrs: HashMap::new(),
             peer_reconnect_state: HashMap::new(),
             abandoned_reconnect_peers: HashSet::new(),

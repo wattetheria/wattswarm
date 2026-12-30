@@ -175,6 +175,7 @@ pub fn publish_pending_scoped_updates(
         if let crate::types::EventPayload::FeedSubscriptionUpdated(payload) = &event.payload
             && payload.subscriber_node_id == local_node_id
         {
+            service.subscriptions_dirty = true;
             let Some(subscription_scope) = super::feed_subscription_target_scope(payload) else {
                 record_publish_outcome(
                     service,

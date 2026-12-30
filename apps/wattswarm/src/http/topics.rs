@@ -278,14 +278,15 @@ pub(crate) async fn topic_subscription_post(
         .map(str::to_owned);
     let active = req.active;
     let agent_envelope = req.agent_envelope;
-    let kind = if agent_envelope
+    let kind = match agent_envelope
         .as_ref()
         .and_then(|e| e.transport_profile.as_deref())
-        == Some("wattswarm_mesh_addressed")
     {
-        "addressed_messages"
-    } else {
-        "messages"
+        Some("wattswarm_mesh_addressed") => "addressed_messages",
+        Some("wattswarm_mesh_full") => {
+            return Err(anyhow!("full history subscriptions are not supported").into());
+        }
+        _ => "messages",
     };
     if feed_key.is_empty() {
         return Err(anyhow!("feed_key is required").into());

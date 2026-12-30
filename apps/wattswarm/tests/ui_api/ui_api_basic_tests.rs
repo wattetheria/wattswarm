@@ -1109,6 +1109,10 @@ fn ui_diagnostics_api_applies_limit_after_mode_filter() {
 #[test]
 fn ui_exposes_local_network_peer_identity_and_listen_addrs() {
     let _guard = env_lock();
+    let _db_lock = DbTestLock::acquire();
+    let schema = reset_test_schema("test");
+    let _schema_guard = EnvVarGuard::set("WATTSWARM_PG_SCHEMA", &schema);
+    let _contacts = EnvVarGuard::set("WATTSWARM_PUBLIC_BOOTSTRAP_CONTACTS", "");
     let _p2p_enabled = EnvVarGuard::set("WATTSWARM_P2P_ENABLED", "true");
     let _listen_addrs =
         EnvVarGuard::set("WATTSWARM_P2P_LISTEN_ADDRS", "127.0.0.1:4010,0.0.0.0:4011");
@@ -1121,10 +1125,11 @@ fn ui_exposes_local_network_peer_identity_and_listen_addrs() {
         let state_dir = dir.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         let db_path = state_dir.join("ui.state");
-        let _ = wattswarm::control::local_node_id(&state_dir).expect("create local identity");
+        let node_id = wattswarm::control::local_node_id(&state_dir).expect("create local identity");
         let app = build_app(UiServerState::new(state_dir, db_path));
 
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -1151,12 +1156,24 @@ fn ui_exposes_local_network_peer_identity_and_listen_addrs() {
                 Value::String("0.0.0.0:4011".to_owned()),
             ]
         );
+        let _bootstrap = EnvVarGuard::set("WATTSWARM_PUBLIC_BOOTSTRAP_CONTACTS", &node_id);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/network/local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_from(response).await["public_bootstrap"], true);
     });
 }
 
 #[test]
 fn ui_exposes_network_bootstrap_bundle() {
     let _guard = env_lock();
+    let _contacts = EnvVarGuard::set("WATTSWARM_PUBLIC_BOOTSTRAP_CONTACTS", "");
     let _db_lock = DbTestLock::acquire();
     let schema = reset_test_schema("test");
     let _schema_guard = EnvVarGuard::set("WATTSWARM_PG_SCHEMA", &schema);
@@ -1165,7 +1182,9 @@ fn ui_exposes_network_bootstrap_bundle() {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let db_path = state_dir.join("ui.state");
-    let genesis = NodeIdentity::random();
+    let seed = [117_u8; 32];
+    std::fs::write(state_dir.join("node_seed.hex"), hex::encode(seed)).unwrap();
+    let genesis = NodeIdentity::from_seed(seed);
     let genesis_node_id = genesis.node_id();
     let network_id = "mainnet:watt-etheria";
     let org_id = "mainnet:watt-etheria:bootstrap";
@@ -1195,6 +1214,17 @@ fn ui_exposes_network_bootstrap_bundle() {
         .unwrap();
     runtime.block_on(async {
         let app = build_app(UiServerState::new(state_dir, db_path));
+        let local = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/network/local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_from(local).await["public_bootstrap"], true);
         let res = app
             .oneshot(
                 Request::builder()

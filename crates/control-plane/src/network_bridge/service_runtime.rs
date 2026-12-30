@@ -926,6 +926,27 @@ impl NetworkBridgeService {
                             "gossip_event",
                         );
                         let ingested_event = ingest_event_envelope(node, &envelope)?;
+                        // With no ordinary neighbor, a burst of announcements
+                        // is the only live hint that the global head changed.
+                        // Check once after the burst, never on an idle timer.
+                        if envelope.scope == SwarmScope::Global
+                            && matches!(
+                                &ingested_event.payload,
+                                crate::types::EventPayload::EventAnnouncement(_)
+                            )
+                            && self
+                                .connected_peers
+                                .iter()
+                                .all(|peer| self.is_global_backfill_provider(peer))
+                            && let Some(recovery) = self
+                                .public_backfills
+                                .get_mut(&BackfillLaneKey::new(&SwarmScope::Global, None))
+                            && recovery.next_check.is_some()
+                            && !recovery.fallback
+                        {
+                            recovery.checked = false;
+                            recovery.next_check = Some(Instant::now() + self.anti_entropy_interval);
+                        }
                         diagnostics::record_diagnostic(
                             self.state_dir.as_deref(),
                             diagnostics::DiagnosticEvent::new(
@@ -1260,6 +1281,7 @@ impl NetworkBridgeService {
                     );
                 }
                 if response.head_only {
+                    self.observe_public_backfill(node, &peer, request_id, &response)?;
                     let local_cursor = self.peer_sync_state.get(&peer).map_or(0, |state| {
                         state.backfill_cursor(&response.scope, response.feed_key.as_deref())
                     });
@@ -1320,6 +1342,7 @@ impl NetworkBridgeService {
                     });
                 }
                 let applied_envelopes = ingest_backfill_response_events(node, &response)?;
+                self.observe_public_backfill(node, &peer, request_id, &response)?;
                 let events = applied_envelopes.len();
                 // Only a returned repair page consumes its review window. Failed
                 // sends can be retried; a rejected event cannot rewind the lane.

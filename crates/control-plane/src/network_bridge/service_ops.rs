@@ -2,6 +2,14 @@ use super::bootstrap_contact::transport_contact_direct_network_addrs;
 use super::*;
 use crate::network_p2p::BackfillFeed;
 
+// Persisted full subscriptions must not trigger a history download while
+// the application is replacing them with addressed subscriptions on startup.
+fn recipient_only(kinds: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| matches!(kind.as_str(), "addressed_messages" | "full_messages"))
+}
+
 impl NetworkBridgeService {
     pub fn observability_snapshot(
         &self,
@@ -199,7 +207,24 @@ impl NetworkBridgeService {
         peer: &NetworkNodeId,
         node: &Node,
     ) -> Result<bool> {
-        let scopes = self.scopes_to_request_for_peer(peer);
+        let mut scopes = self.scopes_to_request_for_peer(peer);
+        // A contact refresh isn't a new recovery. Let the scheduler choose
+        // among multiple providers instead of racing every connection.
+        scopes.retain(|scope| {
+            *scope != SwarmScope::Global
+                || (self.global_backfill_providers.len() == 1
+                    && self.connected_peers.len() == 1
+                    && !self
+                        .public_backfills
+                        .contains_key(&BackfillLaneKey::new(scope, None))
+                    && self
+                        .peer_sync_state
+                        .get(peer)
+                        .is_none_or(|s| s.last_backfill_request_at.is_none()))
+        });
+        if scopes.contains(&SwarmScope::Global) {
+            self.refresh_public_backfills(node)?;
+        }
         self.request_backfill_scopes_for_peer_now(peer, node, &scopes)
     }
 
@@ -255,7 +280,11 @@ impl NetworkBridgeService {
         };
         let scopes = scopes
             .iter()
-            .filter(|scope| **scope != SwarmScope::Global || self.is_global_backfill_provider(peer))
+            .filter(|scope| {
+                **scope != SwarmScope::Global
+                    || self.is_global_backfill_provider(peer)
+                    || self.peer_has_scope_activity(peer, scope)
+            })
             .cloned()
             .collect::<Vec<_>>();
         if scopes.is_empty() {
@@ -280,15 +309,16 @@ impl NetworkBridgeService {
             let request_scope_history = *scope == SwarmScope::Global
                 || (self.subscribed_scope_kinds.contains_key(scope)
                     && (subscriptions.peek().is_none()
-                        || subscriptions.clone().any(|sub| {
-                            !sub.gossip_kinds
-                                .iter()
-                                .any(|kind| kind == "addressed_messages")
-                        })));
+                        || subscriptions
+                            .clone()
+                            .any(|sub| !recipient_only(&sub.gossip_kinds))));
             if request_scope_history {
                 lanes.push(BackfillLaneKey::new(scope, None));
             }
             for subscription in subscriptions {
+                if recipient_only(&subscription.gossip_kinds) {
+                    continue;
+                }
                 let lane = BackfillLaneKey::new(scope, Some(&subscription.feed_key));
                 if !lanes.contains(&lane) {
                     lanes.push(lane);
@@ -369,11 +399,8 @@ impl NetworkBridgeService {
         let subscription =
             node.store
                 .get_feed_subscription(&network, &local, key, &scope_hint_label(scope))?;
-        let Some(subscription) = subscription.filter(|sub| {
-            sub.gossip_kinds
-                .iter()
-                .any(|kind| kind == "addressed_messages")
-        }) else {
+        let Some(subscription) = subscription.filter(|sub| recipient_only(&sub.gossip_kinds))
+        else {
             return Ok(Some(BackfillFeed::All(key.to_owned())));
         };
         let Some(dir) = self.state_dir.as_deref().filter(|_| subscription.active) else {
@@ -419,6 +446,11 @@ impl NetworkBridgeService {
         // A recipient-specific page advances past unrelated events even when
         // empty. A shared head or known-ID list would compare different histories.
         let addressed = matches!(feed_key, Some(BackfillFeed::Addressed { .. }));
+        if lane.feed_key.is_some() && self.public_backfills.contains_key(lane) && !addressed {
+            // A subscription changed while waiting for a fallback. Never
+            // replace a recipient request with an unrestricted history page.
+            return Ok(false);
+        }
         let head_only = head_only && !addressed;
         let from_event_seq = if head_only { review_before } else { cursor };
         let known_event_ids = if head_only || addressed {
@@ -544,13 +576,255 @@ impl NetworkBridgeService {
         )
     }
 
+    fn refresh_public_backfills(&mut self, node: &Node) -> Result<()> {
+        let mut lanes = HashSet::new();
+        if self.subscribed_scopes.contains(&SwarmScope::Global) {
+            lanes.insert(BackfillLaneKey::new(&SwarmScope::Global, None));
+        }
+        let mut addressed = HashSet::new();
+        let mut other = HashSet::new();
+        for sub in node
+            .store
+            .list_active_feed_subscriptions(&current_network_context_id(node), &node.node_id())?
+        {
+            let Some(scope) = scope::parse_scope_hint_string(&sub.scope_hint) else {
+                continue;
+            };
+            if recipient_only(&sub.gossip_kinds) {
+                lanes.insert(BackfillLaneKey::new(&scope, Some(&sub.feed_key)));
+                addressed.insert(scope);
+            } else {
+                other.insert(scope);
+            }
+        }
+        self.addressed_only_scopes = addressed.difference(&other).cloned().collect();
+        self.public_backfills.retain(|lane, _| lanes.contains(lane));
+        for lane in lanes {
+            if !self.public_backfills.contains_key(&lane) {
+                let mut recovery = PublicBackfill::default();
+                if lane.scope == SwarmScope::Global {
+                    // A previous provider may have advertised an event before
+                    // going offline. Its IDs are useful even when its cursor isn't.
+                    for id in self
+                        .peer_sync_state
+                        .values()
+                        .filter_map(|state| state.remote_head_event_ids.get(&lane))
+                        .flatten()
+                        .take(BACKFILL_KNOWN_EVENT_IDS_LIMIT)
+                    {
+                        if node.store.event_seq_for_event_id(id)?.is_none() {
+                            recovery.missing.insert(id.clone());
+                        }
+                    }
+                }
+                self.public_backfills.insert(lane, recovery);
+            }
+        }
+        self.subscriptions_dirty = false;
+        Ok(())
+    }
+
+    pub(super) fn provider_rank(
+        local: &NetworkNodeId,
+        lane: &BackfillLaneKey,
+        peer: &NetworkNodeId,
+    ) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (local, lane, peer).hash(&mut hash);
+        hash.finish()
+    }
+
+    fn fallback_peer(
+        &self,
+        lane: &BackfillLaneKey,
+        now: Instant,
+        tried: &HashSet<NetworkNodeId>,
+    ) -> Option<NetworkNodeId> {
+        let local = self.local_peer_id();
+        self.global_backfill_providers
+            .iter()
+            .filter(|p| {
+                self.connected_peers.contains(*p)
+                    && !tried.contains(*p)
+                    && self.peer_is_eligible_for_scope(p, &lane.scope, now, false)
+                    && self.peer_sync_state[*p].backfill_lane_available_at(
+                        &lane.scope,
+                        lane.feed_key.as_deref(),
+                        now,
+                    )
+            })
+            .max_by_key(|p| Self::provider_rank(&local, lane, p))
+            .cloned()
+    }
+
+    pub(super) fn request_public_backfill(
+        &mut self,
+        node: &Node,
+        lane: &BackfillLaneKey,
+        now: Instant,
+    ) -> Result<bool> {
+        let recovery = &self.public_backfills[lane];
+        let key = lane.feed_key.as_deref();
+        let ordinary_due = recovery.next_check.is_none_or(|due| due <= now);
+        if (!ordinary_due && !recovery.fallback)
+            || !self.subscribed_scopes.contains(&lane.scope)
+            || self.connected_peers.iter().any(|p| {
+                self.peer_sync_state
+                    .get(p)
+                    .is_some_and(|s| s.has_inflight_backfill_lane(&lane.scope, key))
+            })
+        {
+            return Ok(false);
+        }
+        // Global is served by every connected peer. A group still requires
+        // observed activity in that exact scope.
+        let scoped = lane.scope != SwarmScope::Global;
+        let ordinary = self.connected_peers.iter().filter(|p| {
+            !self.is_global_backfill_provider(p)
+                && (!scoped || self.peer_has_scope_activity(p, &lane.scope))
+                && self.runtime.allows_outbound_backfill_to(p)
+                && self.peer_recently_seen_at(p, now)
+                && self.peer_backfill_lane_available(p, &lane.scope, key, now)
+        });
+        let has_source = ordinary.clone().next().is_some();
+        let preferred = || self.best_peer_for_scope(ordinary.cloned(), &lane.scope, now, scoped);
+        let backup = || self.fallback_peer(lane, now, &recovery.tried);
+        let candidate = if let Some(peer) = &recovery.resume
+            && self.connected_peers.contains(peer)
+            && self.peer_backfill_available(peer, now)
+            && self.peer_backfill_lane_available(peer, &lane.scope, key, now)
+        {
+            self.peer_is_eligible_for_scope(peer, &lane.scope, now, false)
+                .then(|| peer.clone())
+        } else if recovery.fallback {
+            // A busy or absent fallback must not turn an unresolved gap
+            // into a tight loop against the same ordinary peer.
+            backup().or_else(|| if ordinary_due { preferred() } else { None })
+        } else if has_source {
+            // A busy peer, or the end of a successful round, isn't a gap.
+            preferred()
+        } else if recovery.checked {
+            return Ok(false);
+        } else {
+            backup()
+        };
+        let Some(peer) = candidate else {
+            return Ok(false);
+        };
+        // Keep a slot for the normal DM/group batch on the same connection.
+        if self.peer_sync_state[&peer]
+            .inflight_backfill_requests
+            .values()
+            .any(|pending| self.public_backfills.contains_key(&pending.lane_key()))
+        {
+            return Ok(false);
+        }
+        if !self.dispatch_backfill_lane(&peer, node, lane, true, now)? {
+            return Ok(false);
+        }
+        self.persist_peer_sync_state_for_peer(&peer);
+        let recovery = self.public_backfills.get_mut(lane).unwrap();
+        // A successful reply clears this. A timeout, disconnect or refusal
+        // releases the existing in-flight slot and can try the next provider.
+        recovery.resume = None;
+        recovery.fallback = true;
+        Ok(true)
+    }
+
+    pub(super) fn observe_public_backfill(
+        &mut self,
+        node: &Node,
+        peer: &NetworkNodeId,
+        request_id: BackfillRequestId,
+        response: &BackfillResponse,
+    ) -> Result<()> {
+        let Some(state) = self.peer_sync_state.get(peer) else {
+            return Ok(());
+        };
+        let Some(pending) = state.inflight_backfill_requests.get(&request_id) else {
+            return Ok(());
+        };
+        let lane = pending.lane_key();
+        let provider = self.is_global_backfill_provider(peer);
+        let Some(recovery) = self.public_backfills.get_mut(&lane) else {
+            return Ok(());
+        };
+        let cursor = state.backfill_cursor(&lane.scope, lane.feed_key.as_deref());
+        // Compare identities, never sequence numbers from different peers.
+        // An explicitly rejected event was delivered; don't re-request it.
+        for id in &response.head_event_ids {
+            if recovery.missing.len() < BACKFILL_KNOWN_EVENT_IDS_LIMIT
+                && !state
+                    .remote_head_event_ids
+                    .get(&lane)
+                    .is_some_and(|ids| ids.contains(id))
+                && node.store.event_seq_for_event_id(id)?.is_none()
+            {
+                recovery.missing.insert(id.clone());
+            }
+        }
+        for envelope in &response.events {
+            recovery.missing.remove(&envelope.event.event_id);
+        }
+        let more = if response.head_only {
+            response.next_from_event_seq > cursor || response.review.is_some()
+        } else {
+            let full_page = response.events.len() == pending.request.limit
+                && response.next_from_event_seq > pending.request.from_event_seq;
+            // An addressed feed never receives review windows, even if a
+            // nonzero review bookmark remains from a previous full feed.
+            full_page
+                || (!matches!(
+                    pending.request.feed_key,
+                    Some(BackfillFeed::Addressed { .. })
+                ) && state
+                    .review_before
+                    .get(&lane)
+                    .is_some_and(|before| *before > 0))
+        };
+        recovery.next_check = None;
+        if more {
+            recovery.resume = Some(peer.clone());
+            return Ok(());
+        }
+        // Another source (including live gossip) may have filled the gap.
+        for id in recovery.missing.clone() {
+            if node.store.event_seq_for_event_id(&id)?.is_some() {
+                recovery.missing.remove(&id);
+            }
+        }
+        // Addressed replies intentionally have no shared head. Verify the
+        // offline interval once, not every time a normal peer returns no rows.
+        let incomplete = !recovery.missing.is_empty()
+            || (!provider && !recovery.checked && response.head_event_ids.is_empty());
+        recovery.checked |= provider || !response.head_event_ids.is_empty();
+        recovery.resume = None;
+        recovery.fallback = incomplete;
+        recovery.next_check = Some(Instant::now() + self.anti_entropy_interval);
+        if !incomplete {
+            recovery.tried.clear();
+        } else if provider {
+            // Only a completed check rules this provider out. Timeouts
+            // and busy responses use the existing peer retry cooldown.
+            recovery.tried.insert(peer.clone());
+        }
+        Ok(())
+    }
+
     pub fn run_anti_entropy(&mut self, node: &Node) -> Result<usize> {
         let now = Instant::now();
         let mut requested = 0usize;
+        if self.subscriptions_dirty {
+            self.refresh_public_backfills(node)?;
+        }
         let mut scopes = self.backfill_scopes();
         scopes.sort_by_key(|scope| matches!(scope, SwarmScope::Global));
         let mut requests_by_peer: HashMap<NetworkNodeId, Vec<SwarmScope>> = HashMap::new();
         for scope in scopes {
+            if scope == SwarmScope::Global || self.addressed_only_scopes.contains(&scope) {
+                continue;
+            }
             let Some(peer) = self.preferred_backfill_peer_for_scope(&scope, now) else {
                 continue;
             };
@@ -570,6 +844,13 @@ impl NetworkBridgeService {
                 .cmp(&right_last)
                 .then_with(|| left.as_str().cmp(right.as_str()))
         });
+        let mut public_lanes = self.public_backfills.keys().cloned().collect::<Vec<_>>();
+        public_lanes.sort_by_key(|lane| self.public_backfills[lane].next_check);
+        for lane in public_lanes {
+            if self.request_public_backfill(node, &lane, now)? {
+                requested += 1;
+            }
+        }
         for (peer, scopes) in requests_by_peer {
             if self.request_backfill_digests_for_peer(&peer, node, &scopes)? {
                 requested += 1;
@@ -582,7 +863,11 @@ impl NetworkBridgeService {
         let scopes = self.backfill_scopes();
         let global_scope = scopes
             .iter()
-            .any(|scope| *scope == SwarmScope::Global && self.is_global_backfill_provider(peer))
+            .any(|scope| {
+                *scope == SwarmScope::Global
+                    && (self.is_global_backfill_provider(peer)
+                        || self.peer_has_scope_activity(peer, scope))
+            })
             .then_some(SwarmScope::Global);
         let Some(state) = self.peer_sync_state.get(peer) else {
             return global_scope.into_iter().collect();
@@ -609,14 +894,18 @@ impl NetworkBridgeService {
     ) -> Option<NetworkNodeId> {
         let peers = self.connected_peers.iter().cloned().collect::<Vec<_>>();
         if *scope == SwarmScope::Global {
-            return self.best_peer_for_scope(
-                peers
-                    .into_iter()
-                    .filter(|peer| self.is_global_backfill_provider(peer)),
-                scope,
-                now,
-                false,
-            );
+            return self
+                .best_peer_for_scope(
+                    peers
+                        .into_iter()
+                        .filter(|peer| !self.is_global_backfill_provider(peer)),
+                    scope,
+                    now,
+                    false,
+                )
+                .or_else(|| {
+                    self.fallback_peer(&BackfillLaneKey::new(scope, None), now, &HashSet::new())
+                });
         }
         self.best_peer_for_scope(peers.into_iter(), scope, now, true)
     }
@@ -955,6 +1244,14 @@ impl NetworkBridgeService {
 
     pub(crate) fn mark_peer_disconnected(&mut self, peer: NetworkNodeId) -> bool {
         let removed = self.connected_peers.remove(&peer);
+        if removed && self.connected_peers.is_empty() {
+            self.public_backfills.clear();
+            self.subscriptions_dirty = true;
+        } else if removed {
+            for recovery in self.public_backfills.values_mut() {
+                recovery.tried.remove(&peer);
+            }
+        }
         if let Some(state) = self.peer_sync_state.get_mut(&peer) {
             state.inflight_backfill_requests.clear();
             state.clear_backfill_recovery_probes();
@@ -1303,7 +1600,13 @@ impl NetworkBridgeService {
         state.known_scopes.insert(scope.clone());
         state.record_remote_head_event_ids(scope, feed_key, head_event_ids);
         let was_pending = state.record_backfill_request_completed(request_id, now);
-        state.next_retry_at = next_retry_at;
+        // Public lanes have their own interval, independent of private traffic.
+        if !self
+            .public_backfills
+            .contains_key(&BackfillLaneKey::new(scope, feed_key))
+        {
+            state.next_retry_at = next_retry_at;
+        }
         if was_pending {
             state.backfill_successes = state.backfill_successes.saturating_add(1);
             state.backfill_failures = 0;

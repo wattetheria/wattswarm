@@ -1108,6 +1108,293 @@ fn connect_crew(local: &mut NetworkBridgeService, provider: &mut NetworkBridgeSe
 }
 
 #[test]
+fn public_backfill_prefers_neighbors_and_recovers_only_missing_history() {
+    let _guard = lock_env_test_mutex();
+    let (dir, mut service) = crew_bridge("two-tier-reader");
+    let (ordinary_dir, mut ordinary) = crew_bridge("two-tier-ordinary");
+    let (provider_dir, mut provider) = crew_bridge("two-tier-provider");
+    connect_crew(&mut service, &mut ordinary, &ordinary_dir);
+    connect_crew(&mut service, &mut provider, &provider_dir);
+    let first = ordinary.local_peer_id();
+    let second = provider.local_peer_id();
+    service.remember_global_backfill_provider(second.clone());
+    for peer in [&first, &second] {
+        service.mark_peer_connected(peer.clone());
+        service.record_peer_scope_activity(peer.clone(), &SwarmScope::Global);
+    }
+    let identities = [
+        NodeIdentity::random(),
+        NodeIdentity::random(),
+        NodeIdentity::random(),
+    ];
+    let members = membership_with_roles(&identities.clone().map(|id| id.node_id()));
+    let [mut local, mut neighbor, mut source] = identities
+        .map(|id| Node::new(id, PgStore::open_in_memory().unwrap(), members.clone()).unwrap());
+    let post = |node: &mut Node, id: &str| {
+        node.emit_at(
+            1,
+            crate::types::EventPayload::CheckpointCreated(crate::types::CheckpointCreatedPayload {
+                checkpoint_id: id.into(),
+                up_to_seq: 0,
+            }),
+            100,
+        )
+        .unwrap()
+    };
+    let known = post(&mut neighbor, "known-by-neighbor");
+    assert!(source.ingest_remote_if_new(known.clone()).unwrap());
+    let missed = post(&mut source, "missed-by-neighbor");
+    service.record_peer_remote_head_event_ids(
+        second.clone(),
+        &SwarmScope::Global,
+        None,
+        &[missed.event_id.clone()],
+    );
+    let exchange = |reader: &mut NetworkBridgeService,
+                    local: &mut Node,
+                    writer: &mut NetworkBridgeService,
+                    source: &mut Node| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sizes = Vec::new();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for public backfill"
+            );
+            if let Some(event @ NetworkRuntimeEvent::BackfillRequest { .. }) =
+                writer.runtime.try_next_event().unwrap()
+            {
+                writer.process_runtime_event(source, event).unwrap();
+            }
+            match reader.runtime.try_next_event().unwrap() {
+                Some(event @ NetworkRuntimeEvent::BackfillResponse { .. }) => {
+                    let NetworkRuntimeEvent::BackfillResponse { peer, response, .. } = &event
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(peer, &writer.local_peer_id());
+                    sizes.push(response.events.len());
+                    let tick = reader.process_runtime_event(local, event).unwrap();
+                    if matches!(tick, NetworkBridgeTick::BackfillApplied { .. }) {
+                        return sizes;
+                    }
+                }
+                Some(NetworkRuntimeEvent::BackfillOutboundFailure { error, .. }) => {
+                    panic!("{error}")
+                }
+                _ => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    };
+    assert_eq!(service.run_anti_entropy(&local).unwrap(), 1);
+    assert_eq!(service.peer_sync_state[&first].inflight_backfills(), 1);
+    assert_eq!(service.peer_sync_state[&second].inflight_backfills(), 0);
+    assert_eq!(
+        exchange(&mut service, &mut local, &mut ordinary, &mut neighbor),
+        [0, 1]
+    );
+    assert!(
+        local
+            .store
+            .event_seq_for_event_id(&known.event_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        local
+            .store
+            .event_seq_for_event_id(&missed.event_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(service.run_anti_entropy(&local).unwrap(), 1);
+    assert_eq!(service.peer_sync_state[&second].inflight_backfills(), 1);
+    assert_eq!(
+        exchange(&mut service, &mut local, &mut provider, &mut source),
+        [0, 1]
+    );
+    assert!(
+        local
+            .store
+            .event_seq_for_event_id(&missed.event_id)
+            .unwrap()
+            .is_some()
+    );
+    service.mark_peer_disconnected(first);
+    let lane = BackfillLaneKey::new(&SwarmScope::Global, None);
+    let now = Instant::now();
+    for i in 1..=4 {
+        let at = now + service.anti_entropy_interval * i;
+        service
+            .peer_sync_state
+            .get_mut(&second)
+            .unwrap()
+            .record_seen_at(at, "test");
+        assert!(!service.request_public_backfill(&local, &lane, at).unwrap());
+        assert_eq!(service.peer_sync_state[&second].inflight_backfills(), 0);
+    }
+    for dir in [dir, ordinary_dir, provider_dir] {
+        wattswarm_network_transport_iroh::shutdown_local_iroh_data_plane(&dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn persisted_full_subscription_only_receives_addressed_backfill() {
+    let _lock = lock_env_test_mutex();
+    let (receiver_dir, mut service) = crew_bridge("public-full");
+    let (sender_dir, mut provider) = crew_bridge("public-sender");
+    connect_crew(&mut service, &mut provider, &sender_dir);
+    let mut sender = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let mut receiver = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let scope = SwarmScope::Group("crew-7".into());
+    let key = "crew.chat";
+    let local = receiver.node_id();
+    receiver
+        .emit_at(
+            1,
+            crate::types::EventPayload::FeedSubscriptionUpdated(
+                crate::types::FeedSubscriptionUpdatedPayload {
+                    network_id: "default".into(),
+                    subscriber_node_id: local,
+                    feed_key: key.into(),
+                    scope_hint: scope_hint_label(&scope),
+                    gossip_kinds: vec!["full_messages".into()],
+                    provider_capabilities: None,
+                    active: true,
+                    agent_envelope: None,
+                },
+            ),
+            100,
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    for (i, (profile, target)) in [
+        ("local_only", None),
+        ("wattswarm_mesh", Some("other")),
+        ("wattswarm_mesh", Some("me")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let post = sender
+            .emit_at(
+                1,
+                crate::types::EventPayload::TopicMessagePosted(
+                    crate::types::TopicMessagePostedPayload {
+                        network_id: "default".into(),
+                        feed_key: key.into(),
+                        scope_hint: scope_hint_label(&scope),
+                        content_ref: sample_topic_content_ref(
+                            &format!("sha256:post-{i}"),
+                            &sender.node_id(),
+                        ),
+                        local_content_cache: Some(json!({"text": format!("post {i}")})),
+                        reply_to_message_id: None,
+                        agent_envelope: Some(crate::types::AgentEnvelope {
+                            protocol: "google_a2a".into(),
+                            transport_profile: Some(profile.into()),
+                            target_agent_id: target.map(str::to_owned),
+                            ..Default::default()
+                        }),
+                    },
+                ),
+                110 + i as u64,
+            )
+            .unwrap();
+        ids.push(post.event_id);
+    }
+    assert_eq!(
+        publish_pending_scoped_updates(&mut provider, &sender, &sender.node_id(), 0).unwrap(),
+        3
+    );
+    assert_eq!(provider.scope_traffic[&scope].published_events, 2);
+    let peer = provider.local_peer_id();
+    let lane = BackfillLaneKey::new(&scope, Some(key));
+    service
+        .subscribe_scope_kinds(&scope, &[GossipKind::Messages])
+        .unwrap();
+    service.mark_peer_connected(peer.clone());
+    service.record_peer_scope_activity(peer.clone(), &scope);
+    // A persisted full subscription has no unrestricted path on reconnect,
+    // including before the local Agent identity becomes available.
+    assert!(
+        !service
+            .request_backfill_scopes_for_peer_now(&peer, &receiver, std::slice::from_ref(&scope))
+            .unwrap()
+    );
+    assert!(
+        !service
+            .dispatch_backfill_lane(&peer, &receiver, &lane, true, Instant::now())
+            .unwrap()
+    );
+    update_network_permission_runtime_state(
+        &receiver_dir,
+        &NetworkPermissionCheckpoint {
+            network_id: "default".into(),
+            node_id: receiver.node_id(),
+            agent_did: "me".into(),
+            permission_status: "active".into(),
+            network_status: "running".into(),
+            revision: 1,
+            credential_id: None,
+            credential_hash: None,
+            credential_expires_at_ms: None,
+            credential_trust_anchor: None,
+            last_error: None,
+            updated_at_ms: 1,
+        },
+    );
+    assert!(
+        service
+            .dispatch_backfill_lane(&peer, &receiver, &lane, true, Instant::now())
+            .unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "addressed backfill timed out");
+        if let Some(event @ NetworkRuntimeEvent::BackfillRequest { .. }) =
+            provider.runtime.try_next_event().unwrap()
+        {
+            let NetworkRuntimeEvent::BackfillRequest { request, .. } = &event else {
+                unreachable!()
+            };
+            assert_eq!(
+                request.feed_key,
+                Some(BackfillFeed::Addressed {
+                    feed_key: key.into(),
+                    target_agent_id: "me".into(),
+                    since_ms: 100,
+                })
+            );
+            provider.process_runtime_event(&mut sender, event).unwrap();
+        }
+        if let Some(event @ NetworkRuntimeEvent::BackfillResponse { .. }) =
+            service.runtime.try_next_event().unwrap()
+        {
+            let NetworkRuntimeEvent::BackfillResponse { response, .. } = &event else {
+                unreachable!()
+            };
+            assert_eq!(response.events.len(), 1);
+            assert_eq!(response.events[0].event.event_id, ids[2]);
+            service.process_runtime_event(&mut receiver, event).unwrap();
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            receiver.store.get_topic_message(id).unwrap().is_some(),
+            i == 2
+        );
+    }
+    for dir in [receiver_dir, sender_dir] {
+        wattswarm_network_transport_iroh::shutdown_local_iroh_data_plane(&dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn lane_longer_than_one_page_is_read_once_and_repairs_missed_events() {
     let local_identity = NodeIdentity::random();
     let remote_identity = NodeIdentity::random();

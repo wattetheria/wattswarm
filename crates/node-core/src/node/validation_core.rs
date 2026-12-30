@@ -397,6 +397,7 @@ impl Node {
                 "events"
                     | "messages"
                     | "addressed_messages"
+                    | "full_messages"
                     | "rules"
                     | "checkpoints"
                     | "summaries"
