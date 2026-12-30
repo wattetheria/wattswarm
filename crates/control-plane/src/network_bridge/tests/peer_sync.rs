@@ -1090,6 +1090,100 @@ fn public_backfill_spreads_load_and_fails_over_one_provider_at_a_time() {
 }
 
 #[test]
+fn global_backfill_rechecks_a_provider_on_a_live_hint_not_on_a_timer() {
+    let mut service = NetworkBridgeService::new(
+        test_network_node(NetworkP2pConfig::default()).unwrap(),
+        &[SwarmScope::Global],
+        &NetworkProtocolParams::default(),
+    )
+    .unwrap();
+    let mut node = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let source = Node::open_in_memory_with_roles(&[Role::Proposer]).unwrap();
+    let provider = random_network_node_id();
+    let ordinary = random_network_node_id();
+    for peer in [&provider, &ordinary] {
+        let (_, contact) = super::super::bootstrap_contact::relay_contact_material_for_peer(
+            peer,
+            &["https://127.0.0.1:1".into()],
+        )
+        .unwrap();
+        service
+            .runtime
+            .upsert_remote_contact_material(peer.to_string(), contact)
+            .unwrap();
+    }
+    service.mark_peer_connected(provider.clone());
+    service.remember_global_backfill_provider(provider.clone());
+    let lane = BackfillLaneKey::new(&SwarmScope::Global, None);
+    let due = |service: &mut NetworkBridgeService| {
+        service.public_backfills.get_mut(&lane).unwrap().next_check = Some(Instant::now());
+    };
+    for hinted in [false, true] {
+        assert_eq!(service.run_anti_entropy(&node).unwrap(), 1);
+        let (&request_id, pending) = service.peer_sync_state[&provider]
+            .inflight_backfill_requests
+            .iter()
+            .next()
+            .unwrap();
+        assert!(pending.request.head_only);
+        let response =
+            backfill_response_for_request(&source, "source", &pending.request, 256, 256).unwrap();
+        service
+            .process_runtime_event(
+                &mut node,
+                NetworkRuntimeEvent::BackfillResponse {
+                    peer: provider.clone(),
+                    request_id,
+                    response,
+                },
+            )
+            .unwrap();
+        // The interval alone never sends a second request to the provider.
+        due(&mut service);
+        assert_eq!(service.run_anti_entropy(&node).unwrap(), 0);
+        if hinted {
+            break;
+        }
+        // A neighbor compares heads on its own, so the hint changes nothing.
+        service.mark_peer_connected(ordinary.clone());
+        service.recheck_global_backfill();
+        assert!(service.public_backfills[&lane].checked);
+        service.mark_peer_disconnected(ordinary.clone());
+        // The provider compares heads with this node, as it does after a restart.
+        // The test has no stream to answer on, so only the reply fails.
+        let unanswered = service
+            .process_runtime_event(
+                &mut node,
+                NetworkRuntimeEvent::BackfillRequest {
+                    peer: provider.clone(),
+                    request: BackfillRequest {
+                        scope: SwarmScope::Global,
+                        from_event_seq: 0,
+                        limit: 8,
+                        head_only: true,
+                        feed_key: None,
+                        exclude_topic_events: true,
+                        known_event_ids: Vec::new(),
+                    },
+                    request_id: serde_json::from_value(serde_json::json!(7)).unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            unanswered
+                .to_string()
+                .contains("unknown backfill response request id")
+        );
+        assert!(!service.public_backfills[&lane].checked);
+        // A hint is not repeated while its check is still waiting.
+        let scheduled = service.public_backfills[&lane].next_check;
+        service.recheck_global_backfill();
+        assert_eq!(service.public_backfills[&lane].next_check, scheduled);
+        due(&mut service);
+    }
+}
+
+#[test]
 fn global_backfill_prefers_connected_neighbors_but_group_requires_known_scope() {
     let dir = temp_startup_dir("backfill-peer-unknown-scope");
     std::fs::write(dir.join("node_seed.hex"), hex::encode([44_u8; 32])).expect("write seed");

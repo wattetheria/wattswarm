@@ -732,6 +732,24 @@ impl NetworkBridgeService {
         Ok(true)
     }
 
+    /// With only providers connected the global feed has no idle timer.
+    /// A live sign that a provider's head moved allows one more check.
+    pub(super) fn recheck_global_backfill(&mut self) {
+        if self
+            .connected_peers
+            .iter()
+            .all(|peer| self.is_global_backfill_provider(peer))
+            && let Some(recovery) = self
+                .public_backfills
+                .get_mut(&BackfillLaneKey::new(&SwarmScope::Global, None))
+            && recovery.checked
+            && !recovery.fallback
+        {
+            recovery.checked = false;
+            recovery.next_check = Some(Instant::now() + self.anti_entropy_interval);
+        }
+    }
+
     pub(super) fn observe_public_backfill(
         &mut self,
         node: &Node,

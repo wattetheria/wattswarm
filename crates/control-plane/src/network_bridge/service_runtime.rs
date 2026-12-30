@@ -926,26 +926,15 @@ impl NetworkBridgeService {
                             "gossip_event",
                         );
                         let ingested_event = ingest_event_envelope(node, &envelope)?;
-                        // With no ordinary neighbor, a burst of announcements
-                        // is the only live hint that the global head changed.
-                        // Check once after the burst, never on an idle timer.
+                        // With no ordinary neighbor, an announcement is a live
+                        // hint that the global head changed.
                         if envelope.scope == SwarmScope::Global
                             && matches!(
                                 &ingested_event.payload,
                                 crate::types::EventPayload::EventAnnouncement(_)
                             )
-                            && self
-                                .connected_peers
-                                .iter()
-                                .all(|peer| self.is_global_backfill_provider(peer))
-                            && let Some(recovery) = self
-                                .public_backfills
-                                .get_mut(&BackfillLaneKey::new(&SwarmScope::Global, None))
-                            && recovery.next_check.is_some()
-                            && !recovery.fallback
                         {
-                            recovery.checked = false;
-                            recovery.next_check = Some(Instant::now() + self.anti_entropy_interval);
+                            self.recheck_global_backfill();
                         }
                         diagnostics::record_diagnostic(
                             self.state_dir.as_deref(),
@@ -1143,6 +1132,14 @@ impl NetworkBridgeService {
                 request_id,
             } => {
                 self.record_peer_liveness_from(peer.clone(), "backfill_request");
+                // A provider that restarted compares heads with us and may
+                // hold an event published while it was offline.
+                if request.scope == SwarmScope::Global
+                    && request.feed_key.is_none()
+                    && self.is_global_backfill_provider(&peer)
+                {
+                    self.recheck_global_backfill();
+                }
                 let authorized = self.inbound_backfill_authorized(&peer, &request);
                 let debug_diagnostics = diagnostics::debug_diagnostics_enabled();
                 let mut serve_metrics = None;

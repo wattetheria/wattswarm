@@ -814,8 +814,12 @@ fn cli_global_announcement_uses_genesis_and_existing_global_pipeline() {
     };
     use wattswarm::types::{EventKind, EventPayload, NetworkProtocolParams};
 
-    fn wait_for(mut condition: impl FnMut() -> bool, message: &str) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+    fn wait_for(condition: impl FnMut() -> bool, message: &str) {
+        wait_within(Duration::from_secs(30), condition, message);
+    }
+
+    fn wait_within(limit: Duration, mut condition: impl FnMut() -> bool, message: &str) {
+        let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
             if condition() {
                 return;
@@ -1249,7 +1253,10 @@ fn cli_global_announcement_uses_genesis_and_existing_global_pipeline() {
     );
     activate(&genesis_url, &genesis.node_id());
     let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        wait_for(
+        // A request in flight when genesis stopped times out, and the peer
+        // cools down for 30 s before it is asked again.
+        wait_within(
+            Duration::from_secs(60),
             || {
                 diagnostic_contains(
                     &receiver_dir,
