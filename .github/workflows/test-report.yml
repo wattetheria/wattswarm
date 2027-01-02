@@ -56,6 +56,11 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Run queue behavior tests on SQLite
+        env:
+          WATTSWARM_RUN_QUEUE_TEST_BACKEND: sqlite
+        run: cargo test -p wattswarm-run-queue --lib -- run_queue::admin_api::tests run_queue::worker::tests
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
@@ -113,6 +118,11 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Run queue behavior tests on SQLite
+        env:
+          WATTSWARM_RUN_QUEUE_TEST_BACKEND: sqlite
+        run: cargo test -p wattswarm-run-queue --lib -- run_queue::admin_api::tests run_queue::worker::tests
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov

@@ -602,7 +602,6 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
     use uuid::Uuid;
     use wattswarm_storage_core::storage::PgStore;
     use wattswarm_storage_core::storage::sqlite_layout::WATTSWARM_SQLITE_FILE;
@@ -614,17 +613,17 @@ mod tests {
     }
 
     impl DbTestLock {
-        fn acquire(queue: &PgRunQueue) -> Option<Self> {
+        fn acquire(queue: &PgRunQueue) -> Self {
             if queue.backend_kind() == wattswarm_storage_core::storage::pg::BackendKind::Sqlite {
-                return Some(Self { client: None });
+                return Self { client: None };
             }
-            let mut client = queue.connect().ok()?;
+            let mut client = queue.connect().expect("connect to worker test database");
             client
                 .query_one("SELECT pg_advisory_lock($1)", &[&TEST_DB_LOCK_KEY])
-                .ok()?;
-            Some(Self {
+                .expect("lock run queue test database");
+            Self {
                 client: Some(client),
-            })
+            }
         }
     }
 
@@ -648,27 +647,28 @@ mod tests {
 
     const TEST_ORG_ID: &str = "local:test-worker:bootstrap";
 
-    fn queue_or_skip() -> Option<PgRunQueue> {
+    fn test_queue() -> (DbTestLock, PgRunQueue) {
         let queue = if sqlite_tests() {
             PgRunQueue::open_in_memory_sqlite()
         } else {
             PgRunQueue::new(test_pg_url())
         }
         .for_org(TEST_ORG_ID);
-        if queue.connect().is_err() {
-            eprintln!("skip run-queue worker tests: database not reachable");
-            return None;
-        }
-        Some(queue)
+        let lock = DbTestLock::acquire(&queue);
+        queue.init_schema().expect("init schema");
+        assert!(
+            !shared_db_is_busy(&queue),
+            "active external runs in worker test org"
+        );
+        purge_worker_runs(&queue);
+        (lock, queue)
     }
 
     fn shared_db_is_busy(queue: &PgRunQueue) -> bool {
         if queue.backend_kind() == wattswarm_storage_core::storage::pg::BackendKind::Sqlite {
             return false;
         }
-        let Ok(mut client) = queue.connect() else {
-            return false;
-        };
+        let mut client = queue.connect().expect("connect to worker test database");
         let row = client
             .query_one(
                 "SELECT EXISTS(
@@ -681,8 +681,8 @@ mod tests {
                 )",
                 &[&queue.org_id()],
             )
-            .ok();
-        row.map(|r| r.get::<_, bool>(0)).unwrap_or(false)
+            .expect("check for external runs");
+        row.get(0)
     }
 
     fn sample_spec(run_id: &str) -> RunSubmitSpec {
@@ -783,36 +783,26 @@ mod tests {
         }
     }
 
-    fn prepare_claimed_step(queue: &PgRunQueue, run_id: &str) -> Option<ClaimedStep> {
+    fn prepare_claimed_step(queue: &PgRunQueue, run_id: &str) -> ClaimedStep {
         queue.submit_run(sample_spec(run_id)).expect("submit");
         queue.kickoff_run(run_id).expect("kickoff");
-        for _ in 0..20 {
-            let claimed = queue
-                .claim_steps("worker-test", 1, 30_000)
-                .expect("claim step");
-            if let Some(step) = claimed.into_iter().find(|s| s.run_id == run_id) {
-                return Some(step);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        None
+        let step = claim_one(queue, "worker-a", run_id);
+        assert_eq!(step.attempt, 1);
+        step
+    }
+
+    fn claim_one(queue: &PgRunQueue, worker: &str, run_id: &str) -> ClaimedStep {
+        let mut steps = queue.claim_steps(worker, 1, 30_000).expect("claim step");
+        assert_eq!(steps.len(), 1, "expected one claim for {run_id}");
+        let step = steps.pop().unwrap();
+        assert_eq!(step.run_id, run_id);
+        step
     }
 
     #[test]
     fn run_worker_once_returns_when_no_work() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         queue
             .run_worker(
                 WorkerOptions {
@@ -831,18 +821,7 @@ mod tests {
     #[test]
     fn finalize_run_if_terminal_recovers_stale_running_run_after_all_steps_finish() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
 
         let run_id = format!("worker-stale-finalize-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
@@ -910,38 +889,10 @@ mod tests {
     #[test]
     fn claim_steps_leases_step_and_promotes_run_to_running() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-claim-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
-        queue.submit_run(sample_spec(&run_id)).expect("submit");
-        queue.kickoff_run(&run_id).expect("kickoff");
-
-        let mut claimed_step: Option<ClaimedStep> = None;
-        for _ in 0..20 {
-            let claimed = queue.claim_steps("worker-a", 1, 30_000).expect("claim");
-            if let Some(step) = claimed.into_iter().find(|s| s.run_id == run_id) {
-                claimed_step = Some(step);
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let Some(first) = claimed_step else {
-            eprintln!("skip worker claim test: target run was not claimable in shared env");
-            cleanup_run(&queue, &run_id);
-            return;
-        };
-        assert_eq!(first.attempt, 1);
+        let first = prepare_claimed_step(&queue, &run_id);
 
         let mut client = queue.connect().expect("connect");
         let step_row = client
@@ -1092,25 +1043,10 @@ mod tests {
     #[test]
     fn mark_remote_dispatched_persists_task_id_for_result_bridge() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip remote dispatch test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-remote-dispatch-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
-        let Some(claimed) = prepare_claimed_step(&queue, &run_id) else {
-            eprintln!("skip remote dispatch test: target run was not claimable in shared env");
-            cleanup_run(&queue, &run_id);
-            return;
-        };
+        let claimed = prepare_claimed_step(&queue, &run_id);
         let task_id = format!(
             "run-{}-{}-{}",
             claimed.run_id, claimed.agent_id, claimed.attempt
@@ -1148,25 +1084,10 @@ mod tests {
     #[test]
     fn recover_expired_leases_moves_steps_to_retry_wait() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-recover-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
-        let Some(claimed) = prepare_claimed_step(&queue, &run_id) else {
-            eprintln!("skip recover lease test: target run was not claimable in shared env");
-            cleanup_run(&queue, &run_id);
-            return;
-        };
+        let claimed = prepare_claimed_step(&queue, &run_id);
 
         let mut client = queue.connect().expect("connect");
         client
@@ -1201,25 +1122,10 @@ mod tests {
     #[test]
     fn process_step_short_circuits_when_run_is_cancelling() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-cancel-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
-        let Some(mut claimed) = prepare_claimed_step(&queue, &run_id) else {
-            eprintln!("skip cancelling test: target run was not claimable in shared env");
-            cleanup_run(&queue, &run_id);
-            return;
-        };
+        let mut claimed = prepare_claimed_step(&queue, &run_id);
         let mut client = queue.connect().expect("connect");
         client
             .execute(
@@ -1251,54 +1157,22 @@ mod tests {
     #[test]
     fn finish_retry_wait_then_success_transitions_and_finalizes_run() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-finish-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
-        let Some(claimed) = prepare_claimed_step(&queue, &run_id) else {
-            eprintln!("skip finish test: target run was not claimable in shared env");
-            cleanup_run(&queue, &run_id);
-            return;
-        };
+        let claimed = prepare_claimed_step(&queue, &run_id);
 
         queue
             .finish_step_retry_wait(&claimed, "temporary error", now_ms().saturating_sub(1))
             .expect("move to retry wait");
-        let lease_id = Uuid::new_v4().to_string();
+        let waiting = queue.run_view(&run_id).expect("view waiting run");
+        assert_eq!(waiting.counts.retry_wait, 1);
+        assert_eq!(waiting.counts.leased, 0);
+        let claimed_again = claim_one(&queue, "worker-b", &run_id);
+        assert_eq!(claimed_again.step_id, claimed.step_id);
+        assert_eq!(claimed_again.attempt, 2);
+        assert_ne!(claimed_again.lease_id, claimed.lease_id);
         let mut client = queue.connect().expect("connect");
-        client
-            .execute(
-                "UPDATE run_steps
-                 SET status = $3,
-                     lease_id = $4,
-                     lease_owner = 'worker-b',
-                     lease_until = TIMESTAMPTZ 'epoch' + ($5::bigint * INTERVAL '1 millisecond'),
-                     attempt = 2
-                 WHERE org_id = $1 AND step_id = $2",
-                &[
-                    &queue.org_id(),
-                    &claimed.step_id,
-                    &STEP_STATUS_LEASED,
-                    &lease_id,
-                    &now_ms().saturating_add(30_000),
-                ],
-            )
-            .expect("set leased again");
-        let claimed_again = ClaimedStep {
-            attempt: 2,
-            lease_id,
-            ..claimed
-        };
 
         queue
             .finish_step_terminal(
@@ -1337,18 +1211,7 @@ mod tests {
     #[test]
     fn tie_with_default_policy_resolves_via_stochastic() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-tie-default-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
         queue
@@ -1407,18 +1270,7 @@ mod tests {
     #[test]
     fn reexplore_policy_requeues_run_and_emits_signal_event() {
         let _guard = test_guard();
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        let Some(_db_lock) = DbTestLock::acquire(&queue) else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
-        if shared_db_is_busy(&queue) {
-            eprintln!("skip worker db test: shared database has active external runs");
-            return;
-        }
-        purge_worker_runs(&queue);
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("worker-reexplore-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
 

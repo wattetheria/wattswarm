@@ -587,10 +587,8 @@ mod tests {
     #[test]
     fn custom_postgres_schema_migrates_legacy_run_queue_once() {
         let pg_url = test_pg_url();
-        let Ok(mut cleanup_client) = postgres::Client::connect(&pg_url, postgres::NoTls) else {
-            eprintln!("skip PostgreSQL run queue migration test: database not reachable");
-            return;
-        };
+        let mut cleanup_client = postgres::Client::connect(&pg_url, postgres::NoTls)
+            .expect("connect to PostgreSQL to exercise the legacy queue migration");
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let source_schema = format!("ws_queue_legacy_{suffix}");
         let target_schema = format!("ws_queue_target_{suffix}");

@@ -567,17 +567,18 @@ mod tests {
     }
 
     impl DbTestLock {
-        fn acquire() -> Option<Self> {
+        fn acquire() -> Self {
             if sqlite_tests() {
-                return Some(Self { client: None });
+                return Self { client: None };
             }
-            let mut client = postgres::Client::connect(&test_pg_url(), postgres::NoTls).ok()?;
+            let mut client = postgres::Client::connect(&test_pg_url(), postgres::NoTls)
+                .expect("connect to admin_api test database");
             client
                 .query_one("SELECT pg_advisory_lock($1)", &[&TEST_DB_LOCK_KEY])
-                .ok()?;
-            Some(Self {
+                .expect("lock run queue test database");
+            Self {
                 client: Some(client),
-            })
+            }
         }
     }
 
@@ -599,34 +600,22 @@ mod tests {
             .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:55432/wattswarm".to_owned())
     }
 
-    fn reset_test_schema_or_skip() -> bool {
-        if sqlite_tests() {
-            return true;
-        }
-        let Ok(mut client) = postgres::Client::connect(&test_pg_url(), postgres::NoTls) else {
-            eprintln!("skip run-queue admin_api tests: postgres not reachable");
-            return false;
-        };
-        client
-            .batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE;
-                 CREATE SCHEMA {TEST_SCHEMA};"
-            ))
-            .is_ok()
-    }
-
-    fn queue_or_skip() -> Option<PgRunQueue> {
-        let queue = if sqlite_tests() {
-            PgRunQueue::open_in_memory_sqlite()
-        } else {
+    fn test_queue() -> (DbTestLock, PgRunQueue) {
+        let mut lock = DbTestLock::acquire();
+        let queue = if let Some(client) = lock.client.as_mut() {
+            client
+                .batch_execute(&format!(
+                    "DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE;
+                     CREATE SCHEMA {TEST_SCHEMA};"
+                ))
+                .expect("reset admin test schema");
             PgRunQueue::with_schema(test_pg_url(), TEST_SCHEMA)
+        } else {
+            PgRunQueue::open_in_memory_sqlite()
         }
         .for_org(TEST_ORG_ID);
-        if queue.connect().is_err() {
-            eprintln!("skip run-queue admin_api tests: database not reachable");
-            return None;
-        }
-        Some(queue)
+        queue.init_schema().expect("init schema");
+        (lock, queue)
     }
 
     fn sample_spec(run_id: &str) -> RunSubmitSpec {
@@ -683,16 +672,7 @@ mod tests {
 
     #[test]
     fn submit_kickoff_cancel_and_query_views() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-flow-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
 
@@ -718,16 +698,7 @@ mod tests {
 
     #[test]
     fn retry_requeues_failed_steps_and_resets_run_status() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-retry-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
         queue.submit_run(sample_spec(&run_id)).expect("submit run");
@@ -759,8 +730,8 @@ mod tests {
 
         queue.retry_run(&run_id).expect("retry run");
         let view = queue.run_view(&run_id).expect("view after retry");
-        assert!(view.status == RUN_STATUS_QUEUED || view.status == RUN_STATUS_RUNNING);
-        assert!(view.counts.queued >= 0);
+        assert_eq!(view.status, RUN_STATUS_QUEUED);
+        assert_eq!(view.counts.queued, 1);
         assert_eq!(view.counts.failed, 0);
 
         let step_row = client
@@ -771,10 +742,8 @@ mod tests {
             .expect("step row");
         let step_status: String = step_row.get(0);
         let step_error: Option<String> = step_row.get(1);
-        assert!(step_status == STEP_STATUS_QUEUED || step_status == "LEASED");
-        if step_status == STEP_STATUS_QUEUED {
-            assert_eq!(step_error, None);
-        }
+        assert_eq!(step_status, STEP_STATUS_QUEUED);
+        assert_eq!(step_error, None);
 
         let events = queue.run_events(&run_id, 10).expect("events");
         assert!(events.iter().any(|e| e.event_type == "RUN_RETRY_REQUESTED"));
@@ -784,16 +753,7 @@ mod tests {
 
     #[test]
     fn run_events_falls_back_to_empty_payload_for_invalid_json() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-events-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
         queue.submit_run(sample_spec(&run_id)).expect("submit run");
@@ -820,16 +780,7 @@ mod tests {
 
     #[test]
     fn stigmergy_submit_and_kickoff_start_collection_without_queueing_steps() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-stigmergy-kickoff-{}", Uuid::new_v4().simple());
         let task_id = format!("task-open-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
@@ -888,16 +839,7 @@ mod tests {
 
     #[test]
     fn stigmergy_completion_requires_matching_claim() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-stigmergy-no-claim-{}", Uuid::new_v4().simple());
         let task_id = format!("task-open-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
@@ -956,16 +898,7 @@ mod tests {
 
     #[test]
     fn stigmergy_threshold_completion_finalizes_once() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-stigmergy-finalize-{}", Uuid::new_v4().simple());
         let task_id = format!("task-open-{}", Uuid::new_v4().simple());
         cleanup_run(&queue, &run_id);
@@ -1030,16 +963,7 @@ mod tests {
 
     #[test]
     fn stigmergy_timeout_opens_next_round_then_fallback_finalizes() {
-        let Some(_db_lock) = DbTestLock::acquire() else {
-            return;
-        };
-        if !reset_test_schema_or_skip() {
-            return;
-        }
-        let Some(queue) = queue_or_skip() else {
-            return;
-        };
-        queue.init_schema().expect("init schema");
+        let (_db_lock, queue) = test_queue();
         let run_id = format!("admin-stigmergy-timeout-{}", Uuid::new_v4().simple());
         let task_id = format!("task-open-{}", Uuid::new_v4().simple());
         let mut spec = sample_stigmergy_spec(&run_id, &task_id);
