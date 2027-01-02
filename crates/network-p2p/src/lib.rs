@@ -996,6 +996,27 @@ mod tests {
 
     #[test]
     fn dialed_iroh_peers_join_existing_gossip_subscriptions() {
+        // Iroh reads process-wide settings. Publish loopback only in this test's process.
+        if std::env::var("WATTSWARM_IROH_BIND_ADDR").as_deref() != Ok("127.0.0.1:0")
+            || std::env::var("WATTSWARM_IROH_PUBLISH_DIRECT_ADDRS").as_deref() != Ok("1")
+        {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("WATTSWARM_IROH_BIND_ADDR", "127.0.0.1:0")
+                .env("WATTSWARM_IROH_PUBLISH_DIRECT_ADDRS", "1")
+                .args([
+                    "--exact",
+                    "tests::dialed_iroh_peers_join_existing_gossip_subscriptions",
+                ])
+                .output()
+                .expect("start loopback gossip test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (_dir_a, node_a) = test_iroh_node(
             NetworkP2pConfig {
                 listen_addrs: vec!["127.0.0.1:0".to_owned()],
@@ -1021,9 +1042,14 @@ mod tests {
             .subscribe_scope(&SwarmScope::Global)
             .expect("subscribe b");
 
-        if runtime_a.listen_addrs().is_empty() || runtime_b.listen_addrs().is_empty() {
-            return;
-        }
+        assert!(
+            !runtime_a.listen_addrs().is_empty(),
+            "no listener on peer a"
+        );
+        assert!(
+            !runtime_b.listen_addrs().is_empty(),
+            "no listener on peer b"
+        );
         let addr_a = format!(
             "{}@{}",
             runtime_a.local_peer_id(),

@@ -3705,13 +3705,8 @@ GsmUIhIoQCUNhf052/0CIF1BBXj/Fv+KaOTT57eFuzSuu/fiepb2kKgmiiS3LP7o\n\
         let peer_b = endpoint_b.to_string();
         export_local_contact_material_for_network_peer_id(dir_a.path(), &peer_a, 1)
             .expect("contact a");
-        let contact_b = export_local_contact_material_for_network_peer_id(dir_b.path(), &peer_b, 1)
-            .expect("contact b");
-        if !contact_has_direct_addr(&contact_b) {
-            shutdown_local_iroh_data_plane(dir_a.path());
-            shutdown_local_iroh_data_plane(dir_b.path());
-            return;
-        }
+        let contact_b = loopback_contact(dir_b.path(), &peer_b);
+        assert!(contact_has_direct_addr(&contact_b));
         let reference =
             put_local_blob_bytes_for_network_peer_id(dir_b.path(), &peer_b, b"remote blob")
                 .expect("put remote blob");
@@ -3931,15 +3926,10 @@ GsmUIhIoQCUNhf052/0CIF1BBXj/Fv+KaOTT57eFuzSuu/fiepb2kKgmiiS3LP7o\n\
         let endpoint_b = local_endpoint_id_from_state_dir(dir_b.path()).expect("endpoint b");
         let peer_a = endpoint_a.to_string();
         let peer_b = endpoint_b.to_string();
-        let contact_a = export_local_contact_material_for_network_peer_id(dir_a.path(), &peer_a, 1)
-            .expect("contact a");
-        let contact_b = export_local_contact_material_for_network_peer_id(dir_b.path(), &peer_b, 1)
-            .expect("contact b");
-        if !contact_has_direct_addr(&contact_a) || !contact_has_direct_addr(&contact_b) {
-            shutdown_local_iroh_data_plane(dir_a.path());
-            shutdown_local_iroh_data_plane(dir_b.path());
-            return;
-        }
+        let contact_a = loopback_contact(dir_a.path(), &peer_a);
+        assert!(contact_has_direct_addr(&contact_a));
+        let contact_b = loopback_contact(dir_b.path(), &peer_b);
+        assert!(contact_has_direct_addr(&contact_b));
         register_remote_contact_material_for_network_peer_id(dir_a.path(), &peer_a, &contact_b)
             .expect("node a learns node b");
         register_remote_contact_material_for_network_peer_id(dir_b.path(), &peer_b, &contact_a)
@@ -4000,13 +3990,8 @@ GsmUIhIoQCUNhf052/0CIF1BBXj/Fv+KaOTT57eFuzSuu/fiepb2kKgmiiS3LP7o\n\
         let peer_b = endpoint_b.to_string();
         export_local_contact_material_for_network_peer_id(dir_a.path(), &peer_a, 1)
             .expect("contact a");
-        let contact_b = export_local_contact_material_for_network_peer_id(dir_b.path(), &peer_b, 1)
-            .expect("contact b");
-        if !contact_has_direct_addr(&contact_b) {
-            shutdown_local_iroh_data_plane(dir_a.path());
-            shutdown_local_iroh_data_plane(dir_b.path());
-            return;
-        }
+        let contact_b = loopback_contact(dir_b.path(), &peer_b);
+        assert!(contact_has_direct_addr(&contact_b));
         set_local_control_stream_handler_for_network_peer_id(
             dir_b.path(),
             &peer_b,
@@ -4371,14 +4356,8 @@ GsmUIhIoQCUNhf052/0CIF1BBXj/Fv+KaOTT57eFuzSuu/fiepb2kKgmiiS3LP7o\n\
         let peer_b = endpoint_b.to_string();
         export_local_contact_material_for_network_peer_id(dir_a.path(), &peer_a, 1)
             .expect("contact a");
-        let bootstrap_contact_b =
-            export_local_contact_material_for_network_peer_id(dir_b.path(), &peer_b, 1)
-                .expect("bootstrap contact b");
-        if !contact_has_direct_addr(&bootstrap_contact_b) {
-            shutdown_local_iroh_data_plane(dir_a.path());
-            shutdown_local_iroh_data_plane(dir_b.path());
-            return;
-        }
+        let bootstrap_contact_b = loopback_contact(dir_b.path(), &peer_b);
+        assert!(contact_has_direct_addr(&bootstrap_contact_b));
         install_local_contact_material_control_handler_for_network_peer_id(dir_b.path(), &peer_b)
             .expect("install contact handler");
 
@@ -4429,17 +4408,8 @@ GsmUIhIoQCUNhf052/0CIF1BBXj/Fv+KaOTT57eFuzSuu/fiepb2kKgmiiS3LP7o\n\
             )
             .expect("write remote artifact");
 
-        let remote_contact = export_local_contact_material_for_network_peer_id(
-            remote_dir.path(),
-            &remote_peer_id,
-            11,
-        )
-        .expect("remote contact material");
-        if !contact_has_direct_addr(&remote_contact) {
-            shutdown_local_iroh_data_plane(local_dir.path());
-            shutdown_local_iroh_data_plane(remote_dir.path());
-            return;
-        }
+        let remote_contact = loopback_contact(remote_dir.path(), &remote_peer_id);
+        assert!(contact_has_direct_addr(&remote_contact));
         let response = fetch_direct_data_for_network_peer_id(
             local_dir.path(),
             &local_peer_id,
