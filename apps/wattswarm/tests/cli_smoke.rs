@@ -1855,19 +1855,12 @@ fn cli_sqlite_node_and_run_queue_lifecycle_smoke() {
 
 #[test]
 fn cli_run_real_flow_with_http_runtime() {
-    if std::env::var("WATTSWARM_ENABLE_NETWORK_TESTS").as_deref() != Ok("1") {
-        return;
-    }
-
     let dir = tempdir().unwrap();
     let state_dir = dir.path().join("state");
     let store = "test.state";
     let schema = CliSchemaGuard::new();
 
-    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-        Ok(listener) => listener,
-        Err(_) => return,
-    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve runtime port");
     let addr = listener.local_addr().unwrap();
     drop(listener);
     let base_url = format!("http://{}", addr);

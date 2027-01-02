@@ -544,6 +544,14 @@ mod agent_event_tests {
         .into_response();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: AgentEventCallbackResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(ack.ok);
+        assert!(ack.acked_at.is_some_and(|timestamp| timestamp > 0));
+        assert_eq!(ack.detail.as_deref(), Some("received friend_request"));
+        assert!(ack.decision.is_none());
     }
 }
 
